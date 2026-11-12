@@ -40,9 +40,11 @@ pub struct Settings {
     pub max_actions_per_frame: usize,
     /// How near (uu) the player must stand to use a bacta dispenser.
     pub bacta_range: f32,
-    /// Health a bacta dispenser gives per second while used.
-    pub bacta_heal_per_second: f32,
-    /// Seconds before a used dispenser works again.
+    /// Seconds a bacta dispenser takes to heal from nothing to full: it
+    /// gives `MaxHealth / this` health a second (the game's `BactaRate`).
+    pub bacta_full_heal_seconds: f32,
+    /// Seconds before a used dispenser works again (the game's
+    /// `BactaRecharging.Duration`).
     pub bacta_recharge_seconds: f32,
     /// Units in front of a dispenser the player is pulled to while using
     /// it (the game's `PlayerOffset`).
@@ -102,8 +104,10 @@ impl Default for Settings {
             prop_health: 100.0,
             max_actions_per_frame: 64,
             bacta_range: 256.0,
-            bacta_heal_per_second: 50.0,
-            bacta_recharge_seconds: 10.0,
+            // BactaDispenser (System/ctgame.u): BactaRate 4,
+            // BactaRecharging.Duration 1.
+            bacta_full_heal_seconds: 4.0,
+            bacta_recharge_seconds: 1.0,
             // BactaDispenserDefaults (Properties/properties.u).
             bacta_player_offset: 90.0,
             // BactaDispenser (System/ctgame.u).
@@ -176,7 +180,7 @@ struct Exits {
 #[serde(deny_unknown_fields)]
 struct Bacta {
     range: Option<f32>,
-    heal_per_second: Option<f32>,
+    full_heal_seconds: Option<f32>,
     recharge_seconds: Option<f32>,
     player_offset: Option<f32>,
     lock_player: Option<bool>,
@@ -259,8 +263,8 @@ impl Settings {
         if let Some(v) = b.range {
             self.bacta_range = v;
         }
-        if let Some(v) = b.heal_per_second {
-            self.bacta_heal_per_second = v;
+        if let Some(v) = b.full_heal_seconds {
+            self.bacta_full_heal_seconds = v.max(0.01);
         }
         if let Some(v) = b.recharge_seconds {
             self.bacta_recharge_seconds = v;

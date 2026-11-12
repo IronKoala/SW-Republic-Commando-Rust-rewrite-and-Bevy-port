@@ -778,13 +778,14 @@ pub(crate) fn heal(
                 .iter()
                 .find(|p| p.name.eq_ignore_ascii_case(&d.name))
                 .is_none_or(|p| p.playing.is_none() && p.last.as_deref() == Some("Load"));
-            let rate = if activated {
-                s.bacta_heal_per_second
-            } else {
-                0.0
-            };
             let (full, fraction) = match health.as_deref_mut() {
                 Some(h) => {
+                    // `BeginActivating`: `MaxHealth / BactaRate` a second.
+                    let rate = if activated {
+                        h.max / s.bacta_full_heal_seconds.max(0.01)
+                    } else {
+                        0.0
+                    };
                     let before = h.current;
                     h.current = (h.current + rate * dt).min(h.max);
                     healed += h.current - before;

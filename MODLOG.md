@@ -3,6 +3,16 @@
 Running record of changes to the Star Wars: Republic Commando Rust and Bevy
 rewrite. Newest entries first. Format and rules are in `MODLOG-template.md`.
 
+## 2026-11-12: Bacta dispensers heal and recharge at the original's speed (rc_scripts, rc_scripts_plugin, data/scripts, rc_game)
+
+- **Changed:** `[bacta] heal_per_second = 50` becomes `full_heal_seconds = 4` (the dispenser gives full health / 4 a second) and `recharge_seconds` goes from 10 to 1, in `data/scripts/scripts.toml` and `rc_scripts::Settings` (`bacta_full_heal_seconds`). `rc_scripts_plugin/src/bacta.rs` heals `max health / full_heal_seconds` a second. `rc_game --script` holds Use for 7.5 s instead of 4.5 at the dispenser, since a heal can now take 4 s after the canister swings in.
+- **Why:** The user wants the original's exact behaviour. Our 50 a second and 10 s rest were our own choices.
+- **Where it comes from:** ctgame.u's script text, `BactaDispenser.BeginActivating`: `DeltaHealth = deltaTime * Player.MaxHealth / BactaRate`; `state Recharging`: `SetTimer(BactaRecharging.Duration)` then back to `Standby`. Class defaults with `rc_probe --classes`: `BactaRate = 4.0`, `BactaRecharging.Duration = 1.0`. `MarkerProperties.u`'s dispenser subclasses (GEO, RAS, CORE, TRN, YYY) set neither.
+- **Tested how:** `cargo test -p rc_scripts -p rc_scripts_plugin`; the settings test now checks 4 and 1 and that the shipped file matches.
+- **Result:** rc_scripts 25 passed, rc_scripts_plugin 27 passed.
+- **Still broken / not tested:** Not tested in a level or on Windows; `rc_game --script` not run here (it needs the maps, which the cloud copy doesn't have). A map could set its own `BactaRecharging` on a placed dispenser; we don't read per-map values for it yet.
+- **Next:** User check on Windows at geo_01a's landing-zone dispenser.
+
 ## 2026-11-12: The bacta power bar fills smoothly, mixing its frames as the game's graphics driver does (rc_effects, rc_effects_plugin, rc_game example)
 
 - **Changed:** New `rc_effects::sim::frame_blend`; `Sprite` gains `next_frame` and `frame_mix`. `rc_effects_plugin`: `OnTopMaterial` becomes `SpriteLookMaterial` (Bevy's standard material plus our `sprite_look.wesl`), with two switches: depth test (`ZTest`) and `MIX_FRAMES`; mixing sprites carry the next frame in `UV_1`. `bacta_zap_check` also checks the power bar mixes frames.

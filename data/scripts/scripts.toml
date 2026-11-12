@@ -57,11 +57,14 @@ default_radius = 2000
 # (about 2 cm each). 256 is the game's own value (BactaDispenser's
 # PlayerRange).
 range = 256
-# Health per second while you hold Use at a dispenser. Our choice: the
-# game's BactaRate (4) feeds native code we haven't read.
-heal_per_second = 50
-# Seconds before a used dispenser works again. Our choice.
-recharge_seconds = 10
+# Seconds a dispenser takes to heal you from nothing to full while you
+# hold Use: it gives your full health divided by this each second. 4 is
+# the game's own (BactaDispenser's BactaRate; its script heals
+# MaxHealth / BactaRate a second).
+full_heal_seconds = 4
+# Seconds before a used dispenser works again. 1 is the game's own
+# (BactaDispenser's BactaRecharging.Duration).
+recharge_seconds = 1
 # While you use a dispenser you are pulled to a spot this many units in
 # front of it, turned to face it, and held there until you let go of Use
 # or your health is full. 90 and the hold are the game's own
