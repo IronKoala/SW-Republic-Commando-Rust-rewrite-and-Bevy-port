@@ -12,7 +12,8 @@
 //! other packages (Properties -> CTCharacters -> CTGame -> Engine), and the
 //! merged result with each value converted to plain names and numbers.
 
-use crate::class_defaults::class_defaults;
+use crate::class_defaults::class_defaults_typed as class_defaults;
+use crate::properties::PropertyType;
 use crate::properties::Value;
 use crate::{ObjectRef, Package};
 use std::collections::{HashMap, HashSet};
@@ -123,6 +124,9 @@ pub struct ClassLibrary {
     packages: Vec<(String, Package, Vec<u8>)>,
     classes: HashMap<String, ClassInfo>,
     property_names: HashSet<String>,
+    /// Each property name (lower case) and the property classes it is
+    /// declared with (`BoolProperty`, `StructProperty`, ...).
+    property_kinds: HashMap<String, HashSet<String>>,
 }
 
 impl ClassLibrary {
@@ -148,11 +152,35 @@ impl ClassLibrary {
                     parent,
                 });
             } else if class.ends_with("Property") {
+                // Only a class's own variables can hold defaults; a
+                // function's parameters and locals share names with them
+                // (`KApplyForce`'s struct `Force`) and would pass junk.
+                let in_class = match crate::ObjectRef::from_index(e.package_index) {
+                    crate::ObjectRef::Export(k) => pkg
+                        .exports
+                        .get(k)
+                        .is_some_and(|o| pkg.export_class_name(o) == "Class"),
+                    _ => false,
+                };
+                if in_class {
+                    self.property_kinds
+                        .entry(obj.clone())
+                        .or_default()
+                        .insert(class.to_string());
+                }
                 self.property_names.insert(obj);
             }
         }
         self.packages.push((name.to_string(), pkg, data));
         Ok(())
+    }
+
+    /// `name` is a real property that can be stored as `kind`.
+    fn declared_as(&self, name: &str, kind: &PropertyType) -> bool {
+        let Some(decl) = self.property_kinds.get(&name.to_ascii_lowercase()) else {
+            return false;
+        };
+        decl.iter().any(|d| kind_fits(d, kind))
     }
 
     pub fn has_class(&self, class: &str) -> bool {
@@ -212,7 +240,7 @@ impl ClassLibrary {
         let (_, pkg, data) = &self.packages[info.package];
         let e = &pkg.exports[info.export];
         let class_name = pkg.name(e.object_name).to_string();
-        let is_property = |n: &str| self.property_names.contains(&n.to_ascii_lowercase());
+        let is_property = |n: &str, k: &PropertyType| self.declared_as(n, k);
         let found = class_defaults(pkg, data, e, &is_property)?;
         Some(
             found
@@ -241,7 +269,7 @@ impl ClassLibrary {
             };
             let (pkg_name, pkg, data) = &self.packages[info.package];
             let e = &pkg.exports[info.export];
-            let is_property = |n: &str| self.property_names.contains(&n.to_ascii_lowercase());
+            let is_property = |n: &str, k: &PropertyType| self.declared_as(n, k);
             let Some(found) = class_defaults(pkg, data, e, &is_property) else {
                 continue;
             };
@@ -287,7 +315,7 @@ impl ClassLibrary {
             };
             let (pkg_name, pkg, data) = &self.packages[info.package];
             let e = &pkg.exports[info.export];
-            let is_property = |n: &str| self.property_names.contains(&n.to_ascii_lowercase());
+            let is_property = |n: &str, k: &PropertyType| self.declared_as(n, k);
             let Some(found) = class_defaults(pkg, data, e, &is_property) else {
                 continue;
             };
@@ -343,5 +371,23 @@ fn convert(pkg: &Package, v: &Value) -> DefaultValue {
         }),
         Value::Name(n) => DefaultValue::Name(pkg.name(*n).to_string()),
         Value::Raw(b) => DefaultValue::Raw(b.clone()),
+    }
+}
+
+/// A value stored as `kind` can belong to a property declared as `decl`
+/// (a property class name). Unlisted declarations accept anything.
+fn kind_fits(decl: &str, kind: &PropertyType) -> bool {
+    use PropertyType::*;
+    match decl {
+        "BoolProperty" => matches!(kind, Bool),
+        "ByteProperty" => matches!(kind, Byte),
+        "IntProperty" => matches!(kind, Int),
+        "FloatProperty" => matches!(kind, Float),
+        "NameProperty" => matches!(kind, Name),
+        "StrProperty" => matches!(kind, Str | String),
+        "ObjectProperty" | "ClassProperty" => matches!(kind, Object | Class),
+        "ArrayProperty" => matches!(kind, Array),
+        "StructProperty" => matches!(kind, Struct | Vector | Rotator),
+        _ => true,
     }
 }

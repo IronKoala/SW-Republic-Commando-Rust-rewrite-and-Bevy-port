@@ -46,6 +46,19 @@ pub fn class_defaults(
     export: &Export,
     is_property: &dyn Fn(&str) -> bool,
 ) -> Option<Defaults> {
+    class_defaults_typed(pkg, data, export, &|n, _| is_property(n))
+}
+
+/// [`class_defaults`], where `is_property` also sees the type each value
+/// is stored as, so a start whose first bytes read as a real property name
+/// with the wrong type (`ATTEWalker`'s bytes read as a struct `Force`
+/// ahead of its `bCanRun = false`) is passed over.
+pub fn class_defaults_typed(
+    pkg: &Package,
+    data: &[u8],
+    export: &Export,
+    is_property: &dyn Fn(&str, &PropertyType) -> bool,
+) -> Option<Defaults> {
     let start = usize::try_from(export.serial_offset).ok()?;
     let len = usize::try_from(export.serial_size).ok()?;
     let body = data.get(start..start.checked_add(len)?)?;
@@ -63,7 +76,7 @@ pub fn class_defaults(
         let clean = props.iter().all(|p| {
             !matches!(p.kind, PropertyType::Unknown(_) | PropertyType::Map)
                 && p.array_index < MAX_ARRAY_INDEX
-                && is_property(pkg.name(p.name))
+                && is_property(pkg.name(p.name), &p.kind)
         });
         if clean {
             return Some(Defaults {

@@ -146,6 +146,10 @@ pub struct CastMember {
     pub root_motion: bool,
     /// Running speed, Unreal units a second (`GroundSpeed`).
     pub ground_speed: f32,
+    /// It can run (`bCanRun`, engine.u's `Pawn`, default true). One that
+    /// can't always walks: `Pawn.SetWalking` sets
+    /// `bIsWalking = !bCanRun || bNewIsWalking` (the AT-TE walker).
+    pub can_run: bool,
     /// Casts a shadow (`bActorShadows`, from the map or the class). Only
     /// characters: in the original only a `Pawn` makes a shadow projector.
     pub shadow: bool,
@@ -471,6 +475,10 @@ pub fn find_cast(
                 .or_else(|| defaults.number("Physics").map(|p| p as i32))
                 == Some(PHYS_ROOT_MOTION),
             ground_speed: number("GroundSpeed", 440.0),
+            can_run: o
+                .get("bCanRun")
+                .map(|v| matches!(v, Val::Bool(true)))
+                .unwrap_or_else(|| defaults.bool("bCanRun").unwrap_or(true)),
             shadow: is_pawn
                 && o.get("bActorShadows")
                     .map(|v| matches!(v, Val::Bool(true)))

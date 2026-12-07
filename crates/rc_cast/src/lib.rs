@@ -274,7 +274,7 @@ fn load_cast(
         log_line(
             &log,
             format!(
-                "{} ({}) at ({:.0}, {:.0}, {:.0}) facing {:.0} deg: {} from {}{}{}{}{}",
+                "{} ({}) at ({:.0}, {:.0}, {:.0}) facing {:.0} deg: {} from {}{}{}{}{}{}",
                 m.name,
                 m.class,
                 m.location[0],
@@ -293,6 +293,7 @@ fn load_cast(
                     String::new()
                 },
                 if m.hidden { ", hidden" } else { "" },
+                if m.can_run { "" } else { ", can't run (always walks)" },
                 if m.skins.is_empty() {
                     String::new()
                 } else {
@@ -370,6 +371,8 @@ pub struct Cast {
     pub yaw: f32,
     run_speed: f32,
     walk_speed: f32,
+    /// `bCanRun`: when false it walks even when told to run.
+    can_run: bool,
     goal: Goal,
     /// The script action waiting for this one to finish.
     waiting: Option<(String, usize)>,
@@ -567,6 +570,7 @@ fn spawn_cast(
             yaw: m.yaw,
             run_speed: m.ground_speed,
             walk_speed: m.ground_speed * file.walk_speed_ratio,
+            can_run: m.can_run,
             goal: Goal::Stand,
             waiting: None,
             scripted: None,
@@ -772,6 +776,8 @@ fn follow_orders(
         let mut finished = false;
         match &o.act {
             CharacterAct::MoveTo { to, walk, face } => {
+                // `Pawn.SetWalking`: `bIsWalking = !bCanRun || bNewIsWalking`.
+                let walk = &(*walk || !c.can_run);
                 let d = dist2d(c.location, *to);
                 log_line(
                     &log,
@@ -946,6 +952,7 @@ fn move_cast(
             _ => None,
         };
         if let Some((to, walk, within, face)) = target {
+            let walk = walk || !c.can_run;
             let d = dist2d(c.location, to);
             let speed = if walk { c.walk_speed } else { c.run_speed };
             if d <= within || speed <= 0.0 {

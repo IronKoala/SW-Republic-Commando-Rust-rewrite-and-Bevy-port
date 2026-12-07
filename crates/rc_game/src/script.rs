@@ -1003,6 +1003,20 @@ fn steps() -> Vec<Step> {
         Check("the two ramp troopers run to where the bombardment lands", |w| {
             ramp_troopers(w, false)
         }),
+        // The AT-TE walker (ScriptedSequence10, WalkerScript): on
+        // BringOnTheWalker it moves to WalkerDestination1. Its class has
+        // `bCanRun` false, so it walks (engine.u `Pawn.SetWalking`), and
+        // its WalkForward animation plays the footsteps
+        // (`veh_GEN_walkerFS_01`/`_03`). The walk doesn't reach the walker
+        // battle, so the check sends the event itself.
+        Note(|w| {
+            w.write_message(rc_game_core::RaiseEvent {
+                name: "BringOnTheWalker".to_string(),
+                by: "the self-test".to_string(),
+            });
+        }),
+        Until("the AT-TE walks with its footsteps", |w| walker_steps(w).is_ok(), 20.0),
+        Check("the AT-TE walks with its footsteps", walker_steps),
         Note(|w| spawner_event(w, "ArialBombardment01")),
         Until(
             "the bombardment's missiles fly in from high above and blow up",
@@ -3531,6 +3545,19 @@ fn anim_sounds_played(w: &mut World) -> Result<String, String> {
     } else {
         Err(got)
     }
+}
+
+fn walker_steps(w: &mut World) -> Result<String, String> {
+    let Some(s) = w.get_resource::<rc_scripts_plugin::anim_sounds::AnimSounds>() else {
+        return Err("no animation sounds read".into());
+    };
+    let steps: Vec<&String> = s
+        .played
+        .iter()
+        .filter(|p| p.contains("ATTEWalker") && p.contains("walkerFS"))
+        .collect();
+    let got = format!("{} footsteps: {:?}", steps.len(), steps.iter().take(4).collect::<Vec<_>>());
+    if steps.len() >= 2 { Ok(got) } else { Err(got) }
 }
 
 /// The map's looping sounds (`rc_scripts_plugin::ambient`): geo_01a's
