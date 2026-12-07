@@ -2011,10 +2011,21 @@ All numbers are in `data/ui/objective_tracker.toml`.
   `DrawHUD` console command) and `bShowObjectiveTracker`. The down state
   (`CTPlayer` state `CtrlIncapacitated`) changes none of these, so the port
   keeps it too.
-- **Ours, not the original's:** the tracker isn't kept in save files, so
-  after a load it shows again at the next tracker step; the port's view
-  yaw is in radians and is rounded to the engine's units; and the sight
-  check runs in the game's update rather than while drawing.
+- **Saves.** The original doesn't keep the tracker in save files. The
+  player's helmet is held in `var transient Helmet Helmet` (engine.u
+  `PlayerController`), and a transient value isn't written to a save.
+  After a load `PlayerController.PostLoadBeginPlay` calls
+  `SpawnDefaultHUD`, and ctgame.u's `CTPlayer.SpawnDefaultHUD` makes a
+  `new class'Helmet'` from the class defaults: nothing followed,
+  `bShowObjectiveTracker` off (it has no default, so false), and the sight
+  check's time and result at zero. So the tracker stays off until a
+  script next runs a tracker step. The port does the same: it saves
+  nothing for the tracker, and leaving the level for a load
+  (`tracker::forget`, `ObjectiveTracker::reset`) puts it back to those
+  defaults.
+- **Ours, not the original's:** the port's view yaw is in radians and is
+  rounded to the engine's units; and the sight check runs in the game's
+  update rather than while drawing.
 
 ### Squad marker jobs reach the level (`markers.rs`, `rc_scripts::markers`)
 
@@ -2834,6 +2845,24 @@ carries `PlayerCamera` gets the sky the same way.
 Loading blocks the game while it runs (about 2 s for geo_01a in a debug
 build in the cloud). Moving it to a background thread is future work; the
 loading screen stays up meanwhile.
+
+**The loading screens (`rc_game/src/loading_screen.rs`).** On entering
+`Loading`, `LoadingScreenPlugin` picks the original's screen for the map
+(`rc_menus::loading::choose`, the original's `LoadMap` rule over
+`LevelLoadingInfo.int` and `System.ini`), resets that page's layout and fills
+it in (`rc_menus::loading::setup`), and sets
+`OriginalMenus::loading_page`. While that is set, the original page is
+drawn instead of the placeholder loading screen (`menu.rs`, system set
+`PlaceholderLoadingScreen`, which steps aside). The bar's value is kept
+by the original engine's rules and `LoadMap`'s stages
+(`rc_menus::loading::Progress`): the map's own `LoadingGate` part is the
+first stage, the other parts count through the second, and the bar is
+full when all are done. On leaving `Loading`, a `CTLoadingInfo` page
+switches to its finished look (`rc_menus::loading::finish`) and
+`LoadingDone::waiting` is set; when play starts it is paused at once with
+`Page::LoadingDone`, which maps to the same original page, and its START
+calls `resume`. Leaving `Play::Paused` clears the wait. A `CTLoading` page
+just closes.
 
 **Checking without looking.** `rc_game --script` presses the same actions a
 player would and checks each step: menu pages, loading, the player moving
@@ -4121,8 +4150,8 @@ down both sides (5, 22, 112 x 432 from `CloneVisorIcons` 0, 0 to 142,
 442, mirrored at 795), the short pieces at the top (106, 22, 86 x 19,
 mirrored at 694) and the compass strip between them (194, 25, 414 x 11,
 `CompassGraphic` repeated). White at 130 while health is high, else the
-health colour (165 at level 2, 150 below; the original pulses that, not
-done). The compass slides with the way you face: the picture's offset is
+health colour (165 at level 2; below half it pulses, `150 + 105 *
+sin(2.5 t)^2`, `alpha_with = "frame_pulse"`). The compass slides with the way you face: the picture's offset is
 the yaw (0..65535) times 0.0001, followed at 3 per second
 (`original_hud::compass_follow`); `scroll = "compass"` on an element
 slides its picture, which repeats (`rc_menus::hud` `tiles`). Group
@@ -4136,10 +4165,80 @@ premultiplied see-through material. So the HUD bends with the glass and
 what lies past the glass's edge isn't seen. The parts not on the glass
 (crosshair, pickup line) are drawn on the screen as before.
 
-Not done yet: the pulsing (squad mates down, no grenades, low health),
-the arrow round each squad panel pointing to that mate, the timer ring
-while a mate works on something, which order uses which picture (ours),
-the shield bars.
+**The shield bars** (Engine.dll `UHelmet::DrawHUD`, right after the
+compass; every number in `data/ui/hud.toml`): along the bottom edge on
+both sides, a faint back, an end and its foot in white, then the bright
+fill in (200, 200, 200) with an outer cap riding on its edge and an inner
+cap. The fill is a few texels of `CloneVisorIcons` stretched over
+whatever width is left (`fill_stretch`), 4 shorter than its share
+(`fill_inset`), and empties from the screen's edge toward the middle; the
+outer cap rides along (`slide_with`). When the shields drop, the bars
+flash for `ShieldFlashDuration` (0.5 s): they swell `int(left * 6)` up
+and down (`grow_with = "shield_hit"`) and the white parts lose `int(left
+/ 0.5 * 155)` of their green and blue unless the shields are charging
+(`redden_with`). Over each fill the original draws its solid band again
+(Engine.dll 0x10432489 to 0x10432821): the same fill, outer cap and inner
+cap, 2 toward the middle, 7 lower and 9 shorter, from texels 191-204 of
+the fill, in the backs' white (red in a hit flash). Together they make
+one smooth bright band. `original_hud::shield_flash` keeps that clock, as the
+original's `LastShield` and `ShieldFlashTime`. A thin strip across the
+top of the glass is drawn in the same colour.
+
+**See-through HUD pictures over the world** (`gpu::Variant::OverScene`):
+the menus' pictures get their alpha lowered so Bevy's linear-light
+blending matches the original over black. The HUD is drawn over the 3D
+world instead, where that made faint pictures (the visor frame: 25% see
+through became 5%) almost vanish, so the HUD keeps the original's alpha
+as it is. Over mid-tone ground that is within a few percent of the
+original; over dark ground it is a little brighter.
+
+**The helmet's start-up sequence** (Engine.dll `UHelmet::DrawHUD`, the
+Helmet defaults in engine.u; `rc_game/src/helmet_start.rs`): the helmet
+keeps `InitTime`, which runs with the level's clock while any phase has
+not ended (and only while the HUD is drawn, since all of this is inside
+`DrawHUD`). From `HealthInitStart` 1.0 to `HealthInitEnd` 3.0 the line
+`HealthInitText` ("SCANNING HEALTH") shows and the health meters fill
+from empty in a straight line (`fill = "health_meter"`); from 3.25 to
+5.25 "CHARGING SHIELDS" and the shield bars fill; from 5.5 to 7.5 "INIT
+SQUAD LINK", only with squad mates, and squad panel *i* stays away until
+`(end - start) / 4 * (i - 1)` is no longer above `(InitTime - start) / i`,
+then blinks (`sin(5 t) * 200 + 55`) until the phase ends. Before its phase
+a bar is empty. The line is drawn centred on (400, 503) of the page in
+OrbitBold15, (164, 200, 208), with opacity `int((sin(10 t) + 1) * 128)`
+kept as a byte. A new level or a loaded game (the level's clock going
+back) starts the sequence again.
+
+**The shield charging sounds** (same code; sounds from Properties.u
+`CTHUDDefaults`): from the bars as drawn this frame (`s`, the start-up
+fill included) and last frame (`LastShield`): when `s` is below 1 and
+rising and the sound isn't on, `ShieldRecharging`
+(`GEN_Sound.Interface.int_GEN_shieldChrgUp_01`) starts; when `s` reaches 1
+or falls while it is on, it stops with a 0.5 s fade and `ShieldCharged`
+(`int_GEN_sqdRevivFull_01`) plays; otherwise, if it is on, it stops at
+once. Dead or down stops it at once. Volume and pitch come from each
+sound's AudioParams (`int_GEN_shieldChrgUp_01` plays at half volume and
+half pitch). Ours: the 0.5 s fade is a straight line (the engine's fade
+curve is in the sound driver, not read).
+
+**The tactical visor's arcs and ring** (Engine.dll
+`UHelmet::DrawTacticalVisionMode`, drawn on the glass page while the visor
+is in tactical mode, the normal combat visor): four arcs of
+`HUDTextures.Icons.TacticalLine` at (47, 118) (mirrored), (721, 118), and
+the same two flipped with their bottoms at 416, white at opacity 92. Each
+time tactical mode starts they grow in over 2 seconds (`fill =
+"tactical"`, new `flip`). `TacticalGraphic` is centred on (100, 140) and
+turns clockwise half a turn a second (`spin_with = "tactical"`; the
+rotation is `DrawRotatedIcon`'s, checked by running it in an emulator).
+These are the bright white arcs on the sides of the original's
+screenshots.
+
+Not done yet: the pulsing (squad mates down, no grenades, low health), the arrow round each squad panel pointing to that
+mate, the timer ring while a mate works on something, which order uses
+which picture (ours), the start-up line giving way to the visor mode's
+name while that shows, the tactical mode's markers for squad mates off
+screen, the red hit-direction arcs (`HUD_Hit2`, in `DrawHelmet`) and the
+health charging sounds. The shield parts blink with `blink =
+"shields"`.
 
 ## Controllers, gyro and the Panini view (`rc_pads`, `rc_panini`)
 
@@ -4306,8 +4405,51 @@ texts end up at 85-90% of their size. If
 the original page can't be drawn, a placeholder page marked as one shows
 the title and text with Continue. Not done: the GEO/RAS/YYY classes differ
 only in the music they play (`musGEO_cadence_lp` and so on); that music
-isn't played yet. Hint screens (`bIsForHintText`) aren't shown: the
-original shows them only with a debug switch.
+isn't played yet. The same action without a `NewLevel` is a hint screen
+(see "The hint screens" below).
+
+**The hint screens.** 29 script steps in geo_01a, geo_01b, geo_01c, geo_03a
+and geo_04d run `ACTION_ShowDebriefingScreen` with only a `Text`,
+`MenuClass=XInterfaceCTMenus.CTPauseHintText` and `bIsForHintText=true`
+(the tutorial pop-ups: crouching, the bacta dispenser, the objective
+tracker, the squad, the sniper and anti-armour attachments...). What the
+original does with them is in its own script in the install:
+`ACTION_ShowDebriefingScreen.InitActionFor` (CTGame.u) shows the page only
+if the step isn't for hint text or `bKeepHintMenusAwfulHack` is on (a
+`globalconfig` of `PlayerController`, `true` in the install's `User.ini`:
+despite its name it is simply "hints on"), and the script goes straight on.
+`PlayerController.ShowMenu` (Engine.u) pauses and opens the page with the
+text. The scripts part sends `rc_game_core::ShowHint`; `rc_game/src/hints.rs`
+checks our `hint_screens` setting, pauses and opens the `hint` page
+(`[pages.hint]` in `data/ui/original_menus.toml`). `rc_menus::hint` fills
+the page in as the class's `Init` and `SetInfoOptions` do: the text in
+`InfoText`, the title and picture hidden, the empty picture frame shown,
+CONTINUE WITH HINTS shown and focused, and with the helmet off the frames
+and text moved up to the class's numbers. CONTINUE WITH HINTS
+(`act:hint_on`) goes on playing; CONTINUE WITHOUT HINTS (`act:hint_off`)
+switches `hint_screens` off, saves the settings and goes on; back does
+nothing, as `CTInfoBase.HandleInputBack` is empty. The pause menu's
+ENABLE HINTS switches them back on. If the page can't be drawn, a
+placeholder page (marked) shows the text with the same two choices.
+With a gamepad, B is CONTINUE WITHOUT HINTS and A is CONTINUE WITH HINTS
+wherever the focus is: the original's console (`KeyEvent` in Engine.u)
+hands `IK_GameA`/`IK_GameB` to the menu's `HandleInputGamePad` before
+anything else, the hint classes take them and return true, and on a PC
+WinDrv.dll sends DirectInput joystick button n as key 0xC8 + n (checked
+in its machine code; 0xC8 is `IK_GameA`, so button 1 is `IK_GameB`). A
+hint asked for while a page shows takes that page's place, as in the
+original: `PlayerController.ShowMenu` only skips `SetPause` when play is
+already paused and still opens the page, and the console's `MenuOpen`
+(Engine.u) destroys the page that was showing. Level scripts don't run
+while paused, so this can only happen within one frame (none of the 29
+does it); a debriefing it replaces doesn't go on to its next map. The HUD (prompt text, objective tracker, meters) stays drawn under the
+hint box, as in the original: Engine.dll's `FPlayerSceneNode::Render`
+calls `UHelmet::DrawHUD` whenever the level is drawn, skipping it only
+for split screen or the console's `NOHUD` debug command (checked in its
+machine code; nothing kept). Every widget's place, size, font, wrap width
+(`InfoText.MaxSizeX` 0.38) and shown/hidden state is the class's own
+default, changed only by its `Init` and `SetInfoOptions`. Not
+done: the other languages' moves (the port reads only English).
 
 Following the first exit of each map from `pro` visits all 56 campaign
 maps in order and ends at `epilogue`; no exit names a missing map.
@@ -5013,14 +5155,73 @@ sound plays with its loudness falling off with distance
 (`sound_half_distance`). Settings are in `data/effects/effects.toml`
 (on/off, size, a particle cap, volume).
 
-Our choices (not checked against the original): a sprite's size is its
-half-width; both the prop's `TransitionSound` and the effect's
-`SpawnSound` play; added-light sprites ignore the colour list's alpha;
-debris bounces off a flat floor at the prop's base, not the level;
-`UseDirectionAs`, `MaxAbsVelocity` and blending between frames are
-ignored; beam and trail emitters aren't drawn; sounds aren't placed in 3D
-yet, only made quieter with distance (the level scripts' 3D sound in
-`rc_scripts_plugin/src/sounds.rs` could be reused).
+**Read from the engine's compiled code** (Engine.dll and Core.dll,
+disassembled in a scratch folder for the bacta dispenser's effect; nothing
+copied into the repository, only the rules written in our own words):
+- *Where a particle starts* (`UParticleEmitter::SpawnParticle`): with a box
+  start, `StartLocationOffset` plus a random point of `StartLocationRange`.
+  For a `PTCS_Independent` emitter (the class default) the random point and
+  the start velocity are turned by the effect's axes, the offset is not; a
+  `PTCS_Relative` emitter keeps everything in its own axes and is turned as
+  it is drawn (we turn it at the start, which comes to the same for an
+  effect that doesn't turn afterwards); `PTCS_Absolute` doesn't turn. Before
+  this, only relative emitters turned, so a hung effect's independent parts
+  (the bacta hologram) stood off in the level's axes.
+- *Which way a sprite faces* (`USpriteEmitter::FillVertexBuffer`,
+  `sim::sprite_axes`): the corners are `Location -/+ right -/+ up`, so the
+  size is a half-width, as we guessed. `PTDU_None` (flat to the camera)
+  uses `Size.X` for both sides: such sprites are always square.
+  `PTDU_Up`: `up` is the particle's last move (`Location - OldLocation`),
+  made length 1, times `Size.Y`; `right` is that move crossed with the line
+  from the camera, made length 1, times `Size.X`. `PTDU_Forward`: `up` is
+  the move crossed with `FVector::GetNonParallel` of it (Core.dll: Y if
+  `|X| > 0.57`, else Z if `|Y| > 0.57`, else X), times `Size.Y`, not made
+  length 1; `right` is the move crossed with `up`, made length 1, times
+  `Size.X`. A particle that hasn't moved has no size. Spin turns both
+  round the view's axis. `PTDU_Normal` and `PTDU_UpAndNormal` are not done
+  (drawn flat to the camera).
+- *Picture frames* (`FillVertexBuffer`, `sim::frame_at`, `sim::frame_cell`):
+  frames run down each column first (column `frame / TextureVSubdivisions`,
+  row `frame % TextureVSubdivisions`). Over a particle's life: with
+  `SubdivisionEnd` set, `SubdivisionStart + floor(max(End - Start, 1) x t)`,
+  otherwise `floor(frames x t)`, kept within the picture.
+- *Depth test* (`USpriteEmitter::RenderParticles`): the emitter's `ZTest`
+  goes to the graphics driver as the particles' depth test. With it off
+  (the bacta hologram's parts) they show over walls and models:
+  `SpriteLookMaterial` (Bevy's standard material plus `sprite_look.wesl`)
+  with the depth compare set to always.
+- *Mixing frames* (`BlendBetweenSubdivisions`, `sim::frame_blend`): only
+  without `UseRandomSubdivision` (`RenderParticles`). `FillVertexBuffer`
+  gives each sprite a second set of texture coordinates for the next frame
+  (`frame + 1`, or the same frame when `frame + 1` equals the frame count
+  `n` used for the frame) and writes the next frame's share,
+  `trunc(fraction(n x t) x 255)`, into the vertex colour's alpha. The
+  graphics driver (D3DDrv.dll, `FD3DRenderInterface::SetParticleMaterial`)
+  sets three texture stages: the frame; the next frame mixed in by the
+  vertex alpha (`D3DTOP_BLENDDIFFUSEALPHA`, colour and alpha); then colour
+  times the vertex colour, alpha from the mix alone. So a mixing sprite's
+  own alpha doesn't show; our fades then dim only added-light sprites'
+  colour. The same `SpriteLookMaterial`, with `MIX_FRAMES`, does this
+  (UV_1 holds the next frame).
+
+Our choices (not checked against the original): both the prop's
+`TransitionSound` and the effect's `SpawnSound` play; added-light sprites
+ignore the colour list's alpha; debris bounces off a flat floor at the
+prop's base, not the level; how and when particles are sent, sizes and
+colours over life, fades and spin rates are our reading of the property
+names (`UParticleEmitter::UpdateParticles` and `SpawnParticles` are not
+read yet); `MaxAbsVelocity` and `UseSubdivisionScale` are ignored; beam and trail emitters aren't drawn; sounds aren't placed
+in 3D yet, only made quieter with distance (the level scripts' 3D sound in
+`rc_scripts_plugin/src/sounds.rs` could be reused). Found, not fixed: our
+`StartLocationShape` numbers are off by one (Engine.u's list is
+`PTLS_Box, PTLS_MovingBox, PTLS_Sphere, PTLS_Polar, PTLS_All`; we read 1 as
+a sphere).
+
+`rc_game`'s example `bacta_zap_check` runs the bacta dispenser's
+`BactaZap_Dispenser` on its own in front of a wall and takes pictures:
+`xvfb-run -a -s "-screen 0 1280x1024x24" cargo run -p rc_game --example bacta_zap_check`
+with `RC_GAME_DIR` set (it needs `Properties/cteffects.u`,
+`System/engine.u` and `Textures/effecttex.utx`).
 
 ### Effect spawners (`FXFactory`, `rc_effects::factory`)
 
@@ -5256,6 +5457,43 @@ fire every 0.05 s.
 it (the original asks for the crosshair on it). The Trandoshan turret's
 four barrels fire one after another for a character gunner. The turret
 weapons' first-person offsets and the E-Web's reload time are guesses.
+
+## Screen shake (`rc_game_core::shake`, `rc_game/src/player.rs`, `rc_scripts_plugin/src/shake.rs`)
+
+Every shake in the original ends in one call on the player's controller,
+`ShakeView(InTime, SustainTime, OutTime, X, Y, Z, YawMag, PitchMag,
+Frequency)`. The port has the same single entry: a `ShakeView` message.
+Anything that wants to shake the view (scripts now; explosions and weapons
+later) sends one.
+
+- **The rules** (`rc_game_core::shake::ShakeState`) follow the game's
+  `Engine.u` script text: a new shake is ignored while a stronger one runs;
+  the strength fades in over `InTime`, holds, and falls as
+  `1 - elapsed / end`; each axis has a value that walks toward a new random
+  target in -1..1 by at most `Frequency` a frame; the turn (Unreal rotation
+  units, cut to a whole number) is added to where the player looks every
+  frame and stays; the movement (Unreal units, world axes) is added to the
+  eye position. A rotation's `Yaw` value shakes up and down and its `Pitch`
+  value left and right, as the original swaps them.
+- **When** (`rc_game/src/player.rs`, `shake_view`): once a frame, right
+  after the player's own turning and its limits, also on a turret, as the
+  engine's `UpdateRotation` does (read from Engine.dll). The camera
+  (`place_camera`) adds `ViewShake::offset` to the eyes.
+- **Where the numbers come from** (`rc_scripts_plugin/src/shake.rs`):
+  `ACTION_ShakeView` steps and `ViewShaker` actors in the map; anything a
+  map leaves out is the class default, read from `Gameplay.u` at level load.
+  If those can't be read, those shakes are skipped and logged, not guessed.
+  A `ViewShaker` shakes only if the player is closer than its
+  `ShakeRadius`; the campaign's four set none, so (as in the original) they
+  never do.
+- **For a VR mod**: the shake is one resource, `ViewShake`, with two
+  switches. `turn_view = false` stops it turning the player's view (a
+  must in VR); `move_camera = false` stops the camera movement. Nothing
+  else depends on them.
+- **Log**: `scripts: ... ShakeView: shake the view: ...` when a script
+  asks, `player: t=... shake from ...` when the view takes it (or
+  ignores it), and `player: ... shake from ... over: N frames, camera moved
+  up to X uu, turned up to P pitch / Y yaw a frame` when it ends.
 
 ## Automatic checks on GitHub (`.github/workflows/ci.yml`)
 
