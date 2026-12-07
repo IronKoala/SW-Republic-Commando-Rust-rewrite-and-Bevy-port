@@ -8,7 +8,7 @@
 //! the game's script packages with `rc_package::class_library`. The mesh is
 //! then found by name in the animation packages (`GameData/Animations/*.ukx`).
 
-use rc_level::scripts::{ScriptActor, Val};
+use rc_level::scripts::{ScriptActor, ScriptObject, Val};
 use rc_package::class_library::ClassLibrary;
 use rc_package::Package;
 use serde::Deserialize;
@@ -471,7 +471,10 @@ pub fn find_cast(
                 None
             },
             yaw: yaw_of(a),
-            scale: number("DrawScale", 1.0),
+            // `DrawScale` times the map's `DrawScale3D` (the briefing
+            // advisor is 0.6 in all three); the cast draws one size, so a
+            // stretched one uses the mean of its three.
+            scale: number("DrawScale", 1.0) * draw_scale_3d(o),
             package,
             mesh,
             // Skins: our cast file first, then what the map sets on this
@@ -486,6 +489,15 @@ pub fn find_cast(
                 })
                 .filter(|s| !s.is_empty())
                 .or_else(|| map_skins.get(&o.export).cloned())
+                // The class's "...Defaults" class (properties.u) is laid
+                // over it, so its skins win: CloneAdvisorDefaults gives the
+                // advisor his hologram skin
+                // (CloneTextures.CloneAdvisorTextures.CloneAdvisor).
+                .or_else(|| {
+                    Some(format!("{}Defaults", o.class))
+                        .filter(|d| lib.has_class(d))
+                        .and_then(|d| lib.object_list(&d, "Skins"))
+                })
                 .or_else(|| lib.object_list(&o.class, "Skins"))
                 .unwrap_or_default(),
             tag: o.tag().to_string(),
@@ -566,5 +578,21 @@ mod tests {
             }
         }
         assert!(checked > 10);
+    }
+}
+
+/// The mean of an actor's `DrawScale3D` (1 when the map doesn't set it).
+fn draw_scale_3d(o: &ScriptObject) -> f32 {
+    match o.get("DrawScale3D") {
+        Some(Val::Raw(b)) if b.len() >= 12 => {
+            let f = |k: usize| f32::from_le_bytes([b[k], b[k + 1], b[k + 2], b[k + 3]]);
+            let v = (f(0) + f(4) + f(8)) / 3.0;
+            if v.is_finite() && v > 0.0 {
+                v
+            } else {
+                1.0
+            }
+        }
+        _ => 1.0,
     }
 }
