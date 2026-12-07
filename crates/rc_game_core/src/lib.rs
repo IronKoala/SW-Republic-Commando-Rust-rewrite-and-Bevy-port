@@ -56,6 +56,7 @@ pub mod paths;
 pub mod pickups;
 pub mod place_light;
 pub mod save;
+pub mod shake;
 pub mod sound;
 mod state;
 pub mod turrets;
@@ -65,11 +66,10 @@ pub mod use_item;
 pub use actions::{Action, ActionState, InputDevice, InputPrompts};
 pub use cutscene::{Cutscene, HeldView, TeleportPlayer};
 pub use events::{
-    BaseCarried,
-    ArrivalPortal, ChangeLevel, CharacterAct, CharacterCollision, CharacterOrder,
+    ArrivalPortal, BaseCarried, ChangeLevel, CharacterAct, CharacterCollision, CharacterOrder,
     CharacterOrderDone, FactoryOrder, LevelScriptsRun, MarkerJob, MarkerJobStep, Passenger,
-    PropAnim, RaiseEvent, Riding, ScriptEvent, ScriptTags, ShowDebriefing, ShowTitleCard, SquadMembership,
-    SquadStanceOrder, UseClaimed,
+    PropAnim, RaiseEvent, Riding, ScriptEvent, ScriptTags, ShowDebriefing, ShowHint,
+    ShowTitleCard, SquadMembership, SquadStanceOrder, UseClaimed,
 };
 pub use hud::{
     HudMessage, PlayerVitals, SquadMember, SquadReadout, SquadStatus, ViewKick, WeaponReadout,
@@ -78,6 +78,7 @@ pub use log::GameLog;
 pub use music::{MusicCue, MusicFades, MusicThreat, MusicThreats};
 pub use paths::GamePaths;
 pub use place_light::{LightTarget, LitByPlace, PlaceLight};
+pub use shake::{ShakeView, StopShake, ViewShake};
 pub use sound::{SoundAt, Voice};
 pub use state::{
     playing, CarryBodies, CurrentLevel, GameSet, GameState, LevelCollision, LoadingGate,
@@ -111,6 +112,9 @@ impl Plugin for CorePlugin {
             .add_message::<pickups::PickedUp>()
             .add_message::<pickups::AddAmmo>()
             .add_message::<ViewKick>()
+            .add_message::<ShakeView>()
+            .add_message::<StopShake>()
+            .init_resource::<ViewShake>()
             .add_message::<ScriptEvent>()
             .add_message::<RaiseEvent>()
             .add_message::<FactoryOrder>()
@@ -126,6 +130,7 @@ impl Plugin for CorePlugin {
             .add_message::<ShowDebriefing>()
             .add_message::<ShowTitleCard>()
             .add_message::<BaseCarried>()
+            .add_message::<ShowHint>()
             .init_resource::<Cutscene>()
             .init_resource::<UseItem>()
             .add_message::<TeleportPlayer>()

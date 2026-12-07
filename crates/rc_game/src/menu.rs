@@ -61,6 +61,9 @@ pub enum Page {
     /// A campaign's title card (`title_card.rs`): it closes by itself;
     /// back does nothing.
     TitleCard,
+    /// A level's hint screen (`hints.rs`). Back does nothing; CONTINUE
+    /// WITH HINTS or CONTINUE WITHOUT HINTS leaves it.
+    Hint,
     /// The original PROFILES page and its NEW PROFILE name page
     /// (`original_profiles.rs`). Only reachable when they can be drawn
     /// from the install; there is no placeholder.
@@ -86,6 +89,8 @@ pub enum Cmd {
     Resume,
     /// Leave the debriefing for the next map.
     Continue,
+    /// Leave a hint screen: with hints (true) or without (false).
+    Hint(bool),
     QuitToMenu,
     Quit,
     Setting(Opt),
@@ -127,6 +132,9 @@ pub struct Menu {
     pub notice: Option<String>,
     /// CONTINUE was chosen on the debriefing (`debriefing.rs` goes on).
     pub go_on: bool,
+    /// A hint screen's button was chosen (`hints.rs` reads it): true for
+    /// CONTINUE WITH HINTS, false for CONTINUE WITHOUT HINTS.
+    pub hint_answer: Option<bool>,
     /// True when the menu needs drawing again.
     dirty: bool,
 }
@@ -140,6 +148,7 @@ impl Menu {
             history: vec![],
             notice: None,
             go_on: false,
+            hint_answer: None,
             dirty: true,
         }
     }
@@ -202,14 +211,17 @@ impl Plugin for MenuPlugin {
                 |mut m: ResMut<Menu>,
                  d: Res<crate::debriefing::Debriefing>,
                  t: Res<crate::title_card::TitleCards>,
+                 h: Res<crate::hints::Hints>,
                  l: Res<crate::loading_screen::LoadingDone>| {
-                    // A level's debriefing and title card pause play too,
+                    // A level's debriefing, title card and hint screens pause play too,
                     // and so does a briefing loading screen once its level
                     // is in.
                     m.reset(if d.showing.is_some() {
                         Page::Debriefing
                     } else if t.showing.is_some() {
                         Page::TitleCard
+                    } else if h.showing.is_some() {
+                        Page::Hint
                     } else if l.waiting {
                         Page::LoadingDone
                     } else {
@@ -370,6 +382,15 @@ pub fn items(
         // Marked: the original page couldn't be drawn. The lines on screen
         // now are shown as the notice under the title; it closes by itself.
         Page::TitleCard => ("TITLE CARD (PLACEHOLDER)".into(), vec![]),
+        // Marked: the original page couldn't be drawn. The hint's text is
+        // shown as the notice under the title.
+        Page::Hint => (
+            "HINT (PLACEHOLDER)".into(),
+            vec![
+                it("Continue with hints", Cmd::Hint(true)),
+                it("Continue without hints", Cmd::Hint(false)),
+            ],
+        ),
         // Not normally reached: play only waits for START when the
         // original screen shows.
         Page::LoadingDone => (
@@ -484,11 +505,12 @@ fn navigate(
     let cmd = if back
         && matches!(
             menu.page,
-            Page::Debriefing | Page::TitleCard | Page::LoadingDone
+            Page::Debriefing | Page::TitleCard | Page::Hint | Page::LoadingDone
         )
     {
         // Only CONTINUE leaves the debriefing, the title card closes by
-        // itself, and START leaves the loaded briefing, as in the original.
+        // itself, only its two buttons leave a hint screen, and only START
+        // a loaded briefing, as in the original.
         None
     } else if back {
         Some(Cmd::Back)
@@ -533,6 +555,7 @@ fn navigate(
             }
         }
         Cmd::Continue => menu.go_on = true,
+        Cmd::Hint(with) => menu.hint_answer = Some(with),
         Cmd::QuitToMenu => next_state.set(GameState::MainMenu),
         Cmd::Quit => {
             log.line("menu: quit");
