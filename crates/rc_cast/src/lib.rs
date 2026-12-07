@@ -42,8 +42,9 @@ use rc_anim::Clip;
 use rc_combat::{Died, Health, Hittable};
 use rc_game_core::units::{to_bevy, to_unreal, UU_PER_UNIT};
 use rc_game_core::{
-    playing, CharacterAct, CharacterOrder, CharacterOrderDone, CurrentLevel, GameLog, GamePaths,
-    GameSet, GameState, Player, PlayerCamera, RaiseEvent, ScriptEvent, ScriptTags,
+    playing, BaseCarried, CharacterAct, CharacterOrder, CharacterOrderDone, CurrentLevel, GameLog, GamePaths,
+    GameSet, GameState, Passenger, Player, PlayerCamera, RaiseEvent, Riding, ScriptEvent,
+    ScriptTags,
 };
 use rc_model::NotifyTrigger;
 use rc_model::{Model, ModelSpec};
@@ -68,22 +69,34 @@ impl Plugin for CastPlugin {
         app.init_resource::<CastCache>()
             .init_resource::<CastPlan>()
             .add_message::<CharacterOrder>()
+            .add_message::<BaseCarried>()
             .add_message::<CharacterOrderDone>()
             .add_message::<ScriptEvent>()
             .add_message::<RaiseEvent>()
             .add_systems(OnEnter(GameState::Loading), load_cast)
             .add_systems(
                 Update,
-                (spawn_cast, follow_orders, trigger_props, move_cast, die)
+                (
+                    spawn_cast.run_if(playing),
+                    // Orders and level events are taken even while play is
+                    // paused: those sent in the frame a pause begins (the
+                    // briefing's gunship passengers, sent as the title card
+                    // pauses play) would otherwise be lost unread.
+                    follow_orders,
+                    trigger_props,
+                    move_cast.run_if(playing),
+                    die.run_if(playing),
+                )
                     .chain()
                     .in_set(GameSet::Simulate)
-                    .run_if(playing),
+                    .run_if(in_state(GameState::InGame)),
             )
             .add_systems(
                 Update,
-                (place_cast, animate_cast)
+                (place_cast, animate_cast, carry_riders)
                     .chain()
                     .in_set(GameSet::View)
+                    .in_set(CastView)
                     .run_if(in_state(GameState::InGame)),
             );
     }
@@ -118,9 +131,17 @@ pub struct CastPlan {
     pub weapons: HashMap<String, Arc<HeldModel>>,
     pub settings: Option<Arc<CastFile>>,
     pub spawned: bool,
+    /// Actors others ride on (see [`read::bases`]).
+    pub bases: HashMap<String, ([f32; 3], f32)>,
 }
 
 pub use rc_effects_plugin::held::{HeldModel, WEAPON_BONE};
+
+/// Where cast members are drawn and what they carry is worked out (in
+/// [`GameSet::View`]). The player's camera comes after it, so a player
+/// riding a moving gunship sees from where the gunship is this frame.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CastView;
 
 /// Read the model for weapon class `weapon`, once per game.
 fn held_model(
@@ -232,6 +253,7 @@ fn load_cast(
         return;
     };
     let (members, notes) = read::find_cast(&scripts.actors, &lib, &meshes, &file, &map_skins);
+    plan.bases = read::bases(&scripts.actors);
     for n in notes {
         log_line(&log, n);
     }
@@ -371,6 +393,77 @@ pub struct Cast {
     life: Option<Life>,
     /// When it died (`time`), once dead.
     died_at: Option<f32>,
+    /// A `BriefingGunship`'s `BriefingAnim`, played when a level event
+    /// triggers it.
+    briefing_anim: Option<String>,
+    /// What it carries on its bones (a `BriefingGunship`'s passengers).
+    riders: Vec<Rider>,
+    /// Where each rider's actor is this frame, in the world (Bevy units):
+    /// its `Location` and turn (set by `animate_cast`).
+    carrying: Vec<(Passenger, Vec3, Quat)>,
+    /// Where it is while it rides another's bone: the world place of its
+    /// model's own origin and its turn (worked out by `carry_riders`).
+    ride: Option<Transform>,
+    /// A character (a `Pawn`): its animations can move it (see
+    /// [`RootStart`]).
+    pawn: bool,
+    /// While a root-motion animation moves it: where that started.
+    root: Option<RootStart>,
+}
+
+/// Where a root-motion animation started moving a character, as
+/// engine.dll keeps it (read locally, nothing copied): every `Pawn`'s
+/// physics (`APawn::startNewPhysics`, and `APawn::performPhysics` with no
+/// physics at all) first tries `physRootMotion`, which moves the actor
+/// whenever its whole-body channel plays a sequence, not looping, at a
+/// rate other than 0, that is marked as root motion, on a mesh whose
+/// first bone is `Move` (`USkeletalMeshInstance::GetMoveCoords`). The
+/// actor's place and turn are then the move bone's now, taken back through
+/// the move bone's at the start and on through the actor's place and turn
+/// at the start (`PostInitAnim` keeps `MoveStart⁻¹ × LocalToWorld`; the
+/// actor goes to `MoveNow × that`). The briefing gunship's `GEO01fly` is
+/// marked: it carries the ship and its passengers down the launch shaft
+/// and out over the battle.
+#[derive(Debug, Clone)]
+struct RootStart {
+    clip: String,
+    /// The actor's `Location` (Unreal units) and yaw when it started.
+    location: [f32; 3],
+    yaw: f32,
+    /// The move bone's place in the mesh at the start frame.
+    start: rc_anim::math::Transform,
+}
+
+/// Where a [`RootStart`] has the actor now that the move bone is at
+/// `now`: its `Location` and yaw. The move bone's turn is followed about
+/// the up axis only, as cast members only turn that way (`GEO01fly`'s move
+/// bone never turns). `scale` is the actor's `DrawScale`
+/// (`LocalToWorld` scales the travel; the mesh's own scale doesn't).
+fn root_moved(r: &RootStart, now: &rc_anim::math::Transform, scale: f32) -> ([f32; 3], f32) {
+    let rel = r.start.inverse().then(now);
+    let fwd = rel.rot.rotate([1.0, 0.0, 0.0]);
+    let turn = fwd[1].atan2(fwd[0]);
+    let (sy, cy) = r.yaw.sin_cos();
+    let d = rel.pos.map(|v| v * scale);
+    (
+        [
+            r.location[0] + d[0] * cy - d[1] * sy,
+            r.location[1] + d[0] * sy + d[1] * cy,
+            r.location[2] + d[2],
+        ],
+        r.yaw + turn,
+    )
+}
+
+/// One passenger on a bone (ctcharacters.u's `BriefingGunship.AttachPassenger`).
+#[derive(Debug, Clone)]
+struct Rider {
+    passenger: Passenger,
+    bone: String,
+    /// `LocationOffset`: Unreal units along the bone's own axes.
+    offset: [f32; 3],
+    /// `RotationOffset`: Unreal pitch, yaw and roll.
+    rotation: [i32; 3],
 }
 
 impl Cast {
@@ -438,6 +531,10 @@ struct Look {
     /// moves to the move bone's place: drawing the move bone's travel
     /// shows the same, as the port doesn't move it.
     in_game: bool,
+    /// Where the model's pieces sit in the member's own space (dropped
+    /// for a model drawn from its origin, and scaled): bone frames are in
+    /// the pieces' space.
+    holder: Transform,
 }
 
 /// Where the held weapon's model goes for bones placed at `local`, in the
@@ -563,6 +660,12 @@ fn spawn_cast(
             trigger: m.prop_trigger.clone(),
             life: m.life.clone(),
             died_at: None,
+            briefing_anim: m.briefing_anim.clone(),
+            riders: Vec::new(),
+            carrying: Vec::new(),
+            ride: None,
+            pawn: m.kind == Kind::Pawn,
+            root: None,
         });
     }
     if !plan.members.is_empty() {
@@ -606,17 +709,15 @@ fn spawn_pieces(
         Kind::Pawn if m.align_bottom => 0.0,
         _ => -model.lift / UU_PER_UNIT,
     } * m.scale;
+    let holder_at = Transform {
+        translation: Vec3::new(0.0, drop, 0.0),
+        // The model faces the game's forward (+X, Bevy +X once
+        // converted), as the cast member's yaw expects.
+        rotation: Quat::IDENTITY,
+        scale: Vec3::splat(m.scale),
+    };
     parent.with_children(|p| {
-        let mut holder = p.spawn((
-            Transform {
-                translation: Vec3::new(0.0, drop, 0.0),
-                // The model faces the game's forward (+X, Bevy +X once
-                // converted), as the cast member's yaw expects.
-                rotation: Quat::IDENTITY,
-                scale: Vec3::splat(m.scale),
-            },
-            Visibility::default(),
-        ));
+        let mut holder = p.spawn((holder_at, Visibility::default()));
         holder.with_children(|c| {
             for (i, s) in model.sections.iter().enumerate() {
                 let (pos, nrm) = model.section_attributes(s, &points, &normals);
@@ -719,6 +820,7 @@ fn spawn_pieces(
         frame: 0.0,
         posed_once: false,
         in_game,
+        holder: holder_at,
     }
 }
 
@@ -733,9 +835,13 @@ fn follow_orders(
     mut orders: MessageReader<CharacterOrder>,
     mut done: MessageWriter<CharacterOrderDone>,
     mut cast: Query<(&mut Cast, &mut Visibility)>,
+    player: Query<Entity, With<Player>>,
+    plan: Res<CastPlan>,
     mut commands: Commands,
     log: Option<Res<GameLog>>,
 ) {
+    // Passengers taken off a bone, set free after the orders.
+    let mut freed: Vec<Passenger> = Vec::new();
     for o in orders.read() {
         let Ok((mut c, mut vis)) = cast.get_mut(o.target) else {
             continue; // not one of ours
@@ -874,6 +980,67 @@ fn follow_orders(
                 commands.entity(o.target).despawn();
                 finished = true;
             }
+            CharacterAct::AttachPassenger {
+                passenger,
+                bone,
+                offset,
+                rotation,
+                attach,
+            } => {
+                finished = true;
+                // ctcharacters.u's `ACTION_AttachToGunship` acts only when
+                // the script's own pawn is a `BriefingGunship`.
+                if !c.class.eq_ignore_ascii_case(read::BRIEFING_GUNSHIP) {
+                    log_line(
+                        &log,
+                        format!(
+                            "{at} is a {}, not a BriefingGunship: AttachToGunship does nothing",
+                            c.class
+                        ),
+                    );
+                } else if !*attach {
+                    c.riders.retain(|r| r.passenger != *passenger);
+                    freed.push(passenger.clone());
+                    log_line(&log, format!("{at} lets go of {passenger:?}"));
+                } else if bone.is_empty() {
+                    // `AttachPassenger` needs a bone.
+                    log_line(
+                        &log,
+                        format!("{at}: no AttachBone; {passenger:?} not attached"),
+                    );
+                } else if let Some(t) = unknown_base(passenger, &plan.bases) {
+                    log_line(
+                        &log,
+                        format!("{at}: nothing tagged {t} in this map carries anything; nothing carried"),
+                    );
+                } else if !c
+                    .look
+                    .as_ref()
+                    .is_some_and(|l| l.model.skeleton.find(bone).is_some())
+                {
+                    log_line(
+                        &log,
+                        format!(
+                            "{at} has no bone {bone} (or no model); {passenger:?} not attached"
+                        ),
+                    );
+                } else {
+                    log_line(
+                        &log,
+                        format!(
+                            "{at} carries {passenger:?} on bone {bone}, offset ({:.0}, {:.0}, {:.0}), turned (pitch {}, yaw {}, roll {})",
+                            offset[0], offset[1], offset[2], rotation[0], rotation[1], rotation[2]
+                        ),
+                    );
+                    c.riders.retain(|r| r.passenger != *passenger);
+                    c.riders.push(Rider {
+                        passenger: passenger.clone(),
+                        bone: bone.clone(),
+                        offset: *offset,
+                        rotation: *rotation,
+                    });
+                }
+            }
         }
         if o.waits {
             if finished {
@@ -886,6 +1053,50 @@ fn follow_orders(
             }
         }
     }
+    // As `DetachPassenger`: the body walks again where it is, and the
+    // player's view is its own again.
+    for p in freed {
+        match p {
+            Passenger::Player => {
+                for e in &player {
+                    commands.entity(e).remove::<Riding>();
+                }
+            }
+            Passenger::Character(e) => {
+                if let Ok((mut c, _)) = cast.get_mut(e) {
+                    c.ride = None;
+                }
+            }
+            // What rides on it stays where it was let go.
+            Passenger::Base(_) => {}
+        }
+    }
+}
+
+/// The tag of a [`Passenger::Base`] that nothing rides on (or that isn't
+/// in the map), for the log; `None` for every other passenger.
+fn unknown_base(p: &Passenger, bases: &HashMap<String, ([f32; 3], f32)>) -> Option<String> {
+    match p {
+        Passenger::Base(t) if !bases.contains_key(&t.to_ascii_lowercase()) => Some(t.clone()),
+        _ => None,
+    }
+}
+
+/// A turn in Bevy's axes as Unreal's pitch, yaw and roll (65536 a turn),
+/// read off the turned axes as engine.u's `Rotator` builds them (forward
+/// `(cp cy, cp sy, sp)`; right's height `-sr cp`, up's `cr cp`). Unreal's
+/// X, Y, Z are Bevy's X, Z, Y.
+fn unreal_rotator(q: Quat) -> [f32; 3] {
+    let ue = |v: Vec3| Vec3::new(v.x, v.z, v.y);
+    let x = ue(q * Vec3::X);
+    let y = ue(q * Vec3::Z);
+    let z = ue(q * Vec3::Y);
+    let k = 65536.0 / std::f32::consts::TAU;
+    [
+        x.z.clamp(-1.0, 1.0).asin() * k,
+        x.y.atan2(x.x) * k,
+        (-y.z).atan2(z.z) * k,
+    ]
 }
 
 fn dist2d(a: [f32; 3], b: [f32; 3]) -> f32 {
@@ -924,7 +1135,9 @@ fn move_cast(
         let goal = c.goal.clone();
         let mut finished = false;
         // Toward a point: (point, walk, stop within, face at the end).
+        // One carried on a bone has no physics of its own (`SetPhysics(PHYS_None)`).
         let target = match &goal {
+            _ if c.ride.is_some() => None,
             Goal::MoveTo { to, walk, face } => Some((*to, *walk, ARRIVED, *face)),
             Goal::MoveToPlayer { tolerance } => {
                 player.map(|p| (p, false, tolerance.max(ARRIVED), None))
@@ -1100,6 +1313,13 @@ fn die(
 /// Put each cast member's body where it is.
 fn place_cast(mut cast: Query<(&Cast, &mut Transform)>) {
     for (c, mut t) in &mut cast {
+        if let Some(r) = c.ride {
+            if t.translation != r.translation || t.rotation != r.rotation {
+                t.translation = r.translation;
+                t.rotation = r.rotation;
+            }
+            continue;
+        }
         let feet =
             rc_movement::Vec3::new(c.location[0], c.location[1], c.location[2] - c.half_height);
         let want =
@@ -1121,7 +1341,37 @@ fn trigger_props(
 ) {
     for e in events.read() {
         for mut c in &mut cast {
-            if c.trigger.is_none() || !c.tag.eq_ignore_ascii_case(&e.name) {
+            if !c.tag.eq_ignore_ascii_case(&e.name) {
+                continue;
+            }
+            // ctcharacters.u's `BriefingGunship.Trigger`: play its
+            // `BriefingAnim` if it has it.
+            if let Some(anim) = c.briefing_anim.clone() {
+                let clip = c.look.as_ref().and_then(|l| l.model.named_clip(&anim));
+                let what = match clip {
+                    Some(clip) => {
+                        let secs = clip.num_frames / clip.rate.max(1.0);
+                        c.scripted = Some(Scripted {
+                            clip,
+                            looping: false,
+                        });
+                        if let Some(l) = c.look.as_mut() {
+                            l.playing = None;
+                        }
+                        format!("plays {anim} ({secs:.2} s)")
+                    }
+                    None => format!("has no animation {anim}; nothing played"),
+                };
+                log_line(
+                    &log,
+                    format!(
+                        "t={:.2} {} triggered by {} ({}): {what}",
+                        c.time, c.name, e.name, e.by
+                    ),
+                );
+                continue;
+            }
+            if c.trigger.is_none() {
                 continue;
             }
             if let Some(what) = c.trigger() {
@@ -1143,7 +1393,7 @@ fn trigger_props(
 fn animate_cast(
     time: Res<Time>,
     plan: Res<CastPlan>,
-    mut cast: Query<(Entity, &mut Cast, &InheritedVisibility, &Transform)>,
+    mut cast: Query<(Entity, &mut Cast, &InheritedVisibility, &mut Transform)>,
     mut held: Query<&mut Transform, Without<Cast>>,
     player: Query<&GlobalTransform, With<PlayerCamera>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
@@ -1160,14 +1410,24 @@ fn animate_cast(
     let mut again = Vec::new();
     // Held weapons to put on their bones.
     let mut weapons_moved = Vec::new();
-    for (entity, mut c, shown, at) in &mut cast {
+    for (entity, mut c, shown, mut at) in &mut cast {
         let name_of = c.name.clone();
         let Cast {
             scripted,
             moving,
             look,
+            riders,
+            carrying,
+            location,
+            yaw,
+            half_height,
+            pawn,
+            root,
+            ride,
+            time: now,
             ..
         } = &mut *c;
+        carrying.clear();
         let Some(look) = look.as_mut() else {
             continue;
         };
@@ -1234,16 +1494,84 @@ fn animate_cast(
         if self_trigger {
             again.push(entity);
         }
+        // A character's root-motion animation moves it (see [`RootStart`]).
+        // Only one drawn as the game draws it: one whose physics is
+        // already root motion shows the travel in its pose instead.
+        let mv = rc_anim::move_bone(&look.model.skeleton.names);
+        let rooted = match clip {
+            Some(k) if *pawn && look.in_game && ride.is_none() && mv.is_some() => {
+                k.root_motion && !looping && k.rate != 0.0
+            }
+            _ => false,
+        };
+        match clip.filter(|_| rooted) {
+            Some(k) => {
+                let move_at = |f: f32| k.sample(&look.model.skeleton, f)[0];
+                if root.as_ref().is_none_or(|r| r.clip != k.name || !same) {
+                    *root = Some(RootStart {
+                        clip: k.name.clone(),
+                        location: *location,
+                        yaw: *yaw,
+                        start: move_at(look.frame),
+                    });
+                    log_line(
+                        &log,
+                        format!(
+                            "t={now:.2} {name_of}'s animation {} moves it along its move bone (root motion) from ({:.0}, {:.0}, {:.0})",
+                            k.name, location[0], location[1], location[2]
+                        ),
+                    );
+                }
+                if let Some(r) = root.as_ref() {
+                    let (l, y) = root_moved(r, &move_at(look.frame), look.holder.scale.x);
+                    *location = l;
+                    *yaw = y;
+                    // Placed now, as `place_cast` would next frame, so its
+                    // passengers ride where it is drawn.
+                    let feet = rc_movement::Vec3::new(l[0], l[1], l[2] - *half_height);
+                    at.translation = to_bevy(feet);
+                    at.rotation = Quat::from_rotation_y(-y);
+                }
+            }
+            None => {
+                if let Some(r) = root.take() {
+                    log_line(
+                        &log,
+                        format!(
+                            "t={now:.2} {name_of}'s animation {} stops moving it, at ({:.0}, {:.0}, {:.0})",
+                            r.clip, location[0], location[1], location[2]
+                        ),
+                    );
+                }
+            }
+        }
         // Hidden or far away ones aren't posed; a still pose only once.
         let far = reach > 0.0 && eye.is_some_and(|e| e.distance(at.translation) > reach);
-        if !shown.get() || (far && look.posed_once) || (clip.is_none() && look.posed_once) {
+        let skip = !shown.get() || (far && look.posed_once) || (clip.is_none() && look.posed_once);
+        // One carrying passengers is always worked out: they follow its
+        // bones even when it isn't drawn.
+        if skip && riders.is_empty() {
             continue;
         }
-        look.posed_once = true;
         let local = match clip {
             Some(k) => look.model.local_clip(k, look.frame),
             None => look.model.skeleton.local.clone(),
         };
+        for r in riders.iter() {
+            let frame = if look.in_game {
+                look.model.bone_frame_in_game(&local, &r.bone)
+            } else {
+                look.model.bone_frame(&local, &r.bone)
+            };
+            if let Some(f) = frame {
+                let (p, q) = carried_at(&at, &look.holder, f, r.offset, r.rotation);
+                carrying.push((r.passenger.clone(), p, q));
+            }
+        }
+        if skip {
+            continue;
+        }
+        look.posed_once = true;
         if let Some((w, h)) = &look.weapon {
             if let Some(t) = weapon_transform(&look.model, &local, h, look.in_game) {
                 weapons_moved.push((*w, t));
@@ -1282,14 +1610,238 @@ fn animate_cast(
     }
 }
 
+/// Unreal's rotation matrix for a rotator (pitch, yaw, roll; 65536 a
+/// turn): its rows are where the turned X, Y and Z axes point (UE2's
+/// `FRotationMatrix`).
+fn rotator_axes(r: [i32; 3]) -> [[f32; 3]; 3] {
+    let a = |v: i32| v as f32 * std::f32::consts::TAU / 65536.0;
+    let (sp, cp) = a(r[0]).sin_cos();
+    let (sy, cy) = a(r[1]).sin_cos();
+    let (sr, cr) = a(r[2]).sin_cos();
+    [
+        [cp * cy, cp * sy, sp],
+        [sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp],
+        [-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp],
+    ]
+}
+
+/// Where a passenger hung on a bone is, as the engine places an actor
+/// attached to a bone (Engine.dll `AActor::UpdateAttachments`, read
+/// locally: the passenger's place and turn are `RelativeLocation` and
+/// `RelativeRotation` taken through the bone's coordinates). `member` is
+/// the carrier's place, `holder` where its model's pieces sit, `frame`
+/// the bone's origin and axes in the pieces' space (one Unreal unit
+/// each). The passenger's `Location` in the world (Bevy units) and its
+/// turn (Bevy axes: the turn that takes the game's forward, Bevy +X, to
+/// its forward).
+fn carried_at(
+    member: &Transform,
+    holder: &Transform,
+    frame: [[f32; 3]; 4],
+    offset: [f32; 3],
+    rotation: [i32; 3],
+) -> (Vec3, Quat) {
+    let [o, x, y, z] = frame.map(Vec3::from);
+    let at = member.transform_point(
+        holder.translation + holder.scale * (o + x * offset[0] + y * offset[1] + z * offset[2]),
+    );
+    let r = rotator_axes(rotation);
+    let axis = |row: [f32; 3]| member.rotation * (x * row[0] + y * row[1] + z * row[2]);
+    // Unreal's X (forward) and Z (up) are Bevy's X and Y; its Y is Bevy's Z.
+    let forward = axis(r[0]).normalize_or_zero();
+    let up = axis(r[2]);
+    let up = (up - forward * forward.dot(up)).normalize_or_zero();
+    let q = Quat::from_mat3(&Mat3::from_cols(forward, up, forward.cross(up)));
+    (at, q)
+}
+
+/// Move what the briefing gunships carry: the player (its [`Riding`]) and
+/// cast members on their bones. When nothing carries the player any more
+/// (the gunship is gone), its view is its own again.
+fn carry_riders(
+    mut commands: Commands,
+    mut cast: Query<(&mut Cast, &mut Transform)>,
+    player: Query<(Entity, Option<&Riding>), With<Player>>,
+    plan: Res<CastPlan>,
+    mut carried: MessageWriter<BaseCarried>,
+    mut told: Local<std::collections::HashSet<String>>,
+    log: Option<Res<GameLog>>,
+) {
+    let mut moves = Vec::new();
+    for (c, _) in &cast {
+        for (p, at, q) in &c.carrying {
+            moves.push((c.name.clone(), p.clone(), *at, *q));
+        }
+    }
+    let mut player_carried = false;
+    for (base, p, at, q) in moves {
+        let u = to_unreal(at);
+        match p {
+            Passenger::Player => {
+                player_carried = true;
+                let Ok((e, now)) = player.single() else {
+                    continue;
+                };
+                let r = Riding {
+                    base: base.clone(),
+                    centre: [u.x, u.y, u.z],
+                    rotation: q,
+                };
+                if now != Some(&r) {
+                    if now.is_none() {
+                        let f = q * Vec3::X;
+                        log_line(
+                            &log,
+                            format!(
+                                "the player rides {base}: body at ({:.0}, {:.0}, {:.0}), facing {:.0} deg",
+                                u.x,
+                                u.y,
+                                u.z,
+                                f.z.atan2(f.x).to_degrees()
+                            ),
+                        );
+                    }
+                    commands.entity(e).insert(r);
+                }
+            }
+            Passenger::Character(e) => {
+                let Ok((mut c, mut placed)) = cast.get_mut(e) else {
+                    continue;
+                };
+                // Drawn from its model's own origin (`bAlignBottom` off).
+                let up = c.look.as_ref().map_or(Vec3::ZERO, |l| {
+                    l.holder.translation
+                        + l.holder.scale * Vec3::new(0.0, l.model.lift / UU_PER_UNIT, 0.0)
+                });
+                if c.ride.is_none() {
+                    log_line(
+                        &log,
+                        format!(
+                            "{} rides {base} at ({:.0}, {:.0}, {:.0})",
+                            c.name, u.x, u.y, u.z
+                        ),
+                    );
+                }
+                let ride = Transform::from_translation(at - q * up).with_rotation(q);
+                // Placed now too (not only by `place_cast` next frame): a
+                // flying gunship moves hundreds of units a frame, and a
+                // frame late its passengers would trail outside it.
+                placed.translation = ride.translation;
+                placed.rotation = ride.rotation;
+                c.ride = Some(ride);
+                c.location = [u.x, u.y, u.z];
+                let f = q * Vec3::X;
+                c.yaw = f.z.atan2(f.x);
+            }
+            Passenger::Base(tag) => {
+                if !plan.bases.contains_key(&tag.to_ascii_lowercase()) {
+                    continue;
+                }
+                let rotation = unreal_rotator(q);
+                if told.insert(tag.to_ascii_lowercase()) {
+                    log_line(
+                        &log,
+                        format!(
+                            "{tag} rides {base} at ({:.0}, {:.0}, {:.0}) turned ({:.0}, {:.0}, {:.0}); what rides on it (AttachTag {tag}) goes along",
+                            u.x, u.y, u.z, rotation[0], rotation[1], rotation[2]
+                        ),
+                    );
+                }
+                carried.write(BaseCarried {
+                    tag,
+                    location: [u.x, u.y, u.z],
+                    rotation,
+                });
+            }
+        }
+    }
+    if !player_carried {
+        if let Ok((e, Some(_))) = player.single() {
+            commands.entity(e).remove::<Riding>();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_yaw_offset_turns_the_passenger() {
+        // A bone along the carrier's own axes: Unreal X, Y, Z are Bevy X,
+        // Z, Y. A quarter turn of yaw (16384) turns forward to Unreal +Y.
+        let frame = [
+            [1.0, 2.0, 3.0],
+            [0.02, 0.0, 0.0],
+            [0.0, 0.0, 0.02],
+            [0.0, 0.02, 0.0],
+        ];
+        let (at, q) = carried_at(
+            &Transform::IDENTITY,
+            &Transform::IDENTITY,
+            frame,
+            [50.0, 0.0, 0.0],
+            [0, 16384, 0],
+        );
+        assert!((at - Vec3::new(2.0, 2.0, 3.0)).length() < 1e-5, "{at}");
+        let f = q * Vec3::X;
+        assert!((f - Vec3::Z).length() < 1e-5, "forward {f}");
+        assert!((q * Vec3::Y - Vec3::Y).length() < 1e-5);
+    }
+
+    #[test]
+    fn rotator_axes_are_unreals() {
+        let r = rotator_axes([0, 0, 0]);
+        assert_eq!(r, [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]);
+        // Pitch up a quarter turn: forward points up.
+        let r = rotator_axes([16384, 0, 0]);
+        assert!((r[0][2] - 1.0).abs() < 1e-6);
+    }
 
     #[test]
     fn turning_takes_the_short_way_round() {
         let y = turn_toward(3.0, -3.0, 0.1);
         assert!(y > 3.0, "turned the long way: {y}");
         assert!((turn_toward(0.0, 0.05, 0.1) - 0.05).abs() < 1e-4);
+    }
+
+    #[test]
+    fn root_motion_moves_from_where_the_actor_started() {
+        use rc_anim::math::{Quat as AQuat, Transform as AT};
+        // The move bone starts 100 up and travels 10 forward (mesh X) and
+        // 5 down; the actor faces a quarter turn (Unreal +Y) and is drawn
+        // at scale 2.
+        let r = RootStart {
+            clip: "GEO01fly".into(),
+            location: [1000.0, 2000.0, 300.0],
+            yaw: std::f32::consts::FRAC_PI_2,
+            start: AT {
+                rot: AQuat::IDENTITY,
+                pos: [0.0, 0.0, 100.0],
+            },
+        };
+        let (at, yaw) = root_moved(&r, &r.start, 2.0);
+        assert_eq!(at, r.location, "no jump on the first frame");
+        assert!((yaw - r.yaw).abs() < 1e-5);
+        let now = AT {
+            rot: AQuat::IDENTITY,
+            pos: [10.0, 0.0, 95.0],
+        };
+        let (at, _) = root_moved(&r, &now, 2.0);
+        let want = [1000.0, 2020.0, 290.0];
+        for k in 0..3 {
+            assert!((at[k] - want[k]).abs() < 1e-3, "{at:?}");
+        }
+    }
+
+    #[test]
+    fn a_turn_reads_back_as_unreals_rotator() {
+        // The cast places a yaw as Bevy's turn about Y by minus the yaw.
+        let r = unreal_rotator(Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2));
+        assert!((r[0]).abs() < 0.5 && (r[1] - 16384.0).abs() < 0.5 && r[2].abs() < 0.5, "{r:?}");
+        // Pitch up a quarter turn's half (8192): forward rises.
+        let q = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
+        let r = unreal_rotator(q);
+        assert!((r[0] - 8192.0).abs() < 0.5 && r[1].abs() < 0.5 && r[2].abs() < 0.5, "{r:?}");
     }
 }

@@ -46,6 +46,7 @@ mod settings;
 mod sound_options;
 mod subtitles;
 mod theme;
+mod title_card;
 mod visor;
 
 use bevy::prelude::*;
@@ -532,6 +533,7 @@ fn main() -> AppExit {
     app.add_plugins(visor::GameVisorPlugin);
     app.add_plugins(cutscene::CutscenePlugin);
     app.add_plugins(objective_tracker::ObjectiveTrackerPlugin);
+    app.add_plugins(title_card::TitleCardPlugin);
     app.configure_sets(
         Update,
         player::PlayerMoveSet.before(rc_squad_plugin::SquadSet),
@@ -545,6 +547,12 @@ fn main() -> AppExit {
     app.configure_sets(
         Update,
         rc_turrets_plugin::TurretSet.before(player::PlayerMoveSet),
+    );
+    // A mover the gunship carries (and what rides on it) goes where the
+    // gunship holds it this frame.
+    app.configure_sets(
+        Update,
+        rc_cast::CastView.before(rc_movers_plugin::MoverSystems),
     );
     // Use at a turret is the turret's, not a squad order.
     app.configure_sets(

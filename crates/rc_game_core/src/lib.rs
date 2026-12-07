@@ -53,8 +53,8 @@ mod hud;
 mod log;
 pub mod music;
 pub mod paths;
-pub mod place_light;
 pub mod pickups;
+pub mod place_light;
 pub mod save;
 pub mod shake;
 pub mod sound;
@@ -66,10 +66,10 @@ pub mod use_item;
 pub use actions::{Action, ActionState, InputDevice, InputPrompts};
 pub use cutscene::{Cutscene, HeldView, TeleportPlayer};
 pub use events::{
-    ArrivalPortal, ChangeLevel, CharacterAct, CharacterCollision, CharacterOrder, CharacterOrderDone,
-    FactoryOrder,
-    LevelScriptsRun, MarkerJob, MarkerJobStep, PropAnim, RaiseEvent, ScriptEvent, ScriptTags,
-    ShowDebriefing, ShowHint, SquadMembership, SquadStanceOrder, UseClaimed,
+    ArrivalPortal, BaseCarried, ChangeLevel, CharacterAct, CharacterCollision, CharacterOrder,
+    CharacterOrderDone, FactoryOrder, LevelScriptsRun, MarkerJob, MarkerJobStep, Passenger,
+    PropAnim, RaiseEvent, Riding, ScriptEvent, ScriptTags, ShowDebriefing, ShowHint,
+    ShowTitleCard, SquadMembership, SquadStanceOrder, UseClaimed,
 };
 pub use hud::{
     HudMessage, PlayerVitals, SquadMember, SquadReadout, SquadStatus, ViewKick, WeaponReadout,
@@ -128,6 +128,8 @@ impl Plugin for CorePlugin {
             .add_message::<ChangeLevel>()
             .add_message::<TurretOrder>()
             .add_message::<ShowDebriefing>()
+            .add_message::<ShowTitleCard>()
+            .add_message::<BaseCarried>()
             .add_message::<ShowHint>()
             .init_resource::<Cutscene>()
             .init_resource::<UseItem>()

@@ -70,6 +70,7 @@ pub mod shake;
 pub mod sight;
 pub mod sounds;
 pub mod tracker;
+pub mod trigger_lights;
 
 use bevy::prelude::*;
 use rc_combat::{Damage, DamageKind};
@@ -160,7 +161,13 @@ impl Plugin for ScriptsPlugin {
                     blink_hud,
                     tracker::track,
                     fx_factories::run,
-                    placed_emitters::run,
+                    (
+                        placed_emitters::run,
+                        placed_emitters::ride,
+                        placed_emitters::hide,
+                        trigger_lights::switch,
+                    )
+                        .chain(),
                     projectiles::fly,
                     breakables::show,
                     characters::cast,
@@ -366,6 +373,8 @@ pub struct PlayStats {
     pub add_ammo: Vec<String>,
     /// HUD blinks started (`ACTION_BlinkHUD...`): `Kind seconds`.
     pub hud_blinks: Vec<String>,
+    /// Title cards asked for (`ACTION_ShowTitleCardScreen`), by `Args`.
+    pub title_cards: Vec<String>,
     /// Squad marker job steps carried out: `ANCHOR Step`.
     pub marker_steps: Vec<String>,
     /// Locked doors opened by a breach or a slice (mover names).
@@ -391,7 +400,12 @@ impl LevelScript {
 /// The map's scripting as read while loading, waiting for the movers'
 /// triggers.
 #[derive(Resource)]
-struct Loaded(MapScripts, Settings, Vec<rc_level::scripts::Place>);
+struct Loaded(
+    MapScripts,
+    Settings,
+    Vec<rc_level::scripts::Place>,
+    Result<Vec<rc_effects::read::PlacedEffect>, String>,
+);
 
 fn begin(
     mut commands: Commands,
@@ -422,17 +436,21 @@ fn begin(
                     let m = rc_level::scripts::read(&p, &d, &l);
                     // What the map's objective tracker steps point at.
                     let targets = tracker::read_targets(&p, &d, &l, &m, &paths, &log);
-                    (m, rc_level::scripts::places(&p, &d, &l), targets)
+                    // The effects the map places, with the map's own copies
+                    // of their emitters (see placed_emitters.rs).
+                    let effects = rc_effects::read::Library::open(&paths.game_data())
+                        .map(|lib| lib.placed_effects(&p, map, &d));
+                    (m, rc_level::scripts::places(&p, &d, &l), targets, effects)
                 })
                 .map_err(|e| e.to_string())
         });
     match read {
-        Ok((m, places, targets)) => {
+        Ok((m, places, targets, effects)) => {
             for f in &m.failures {
                 log.line(format!("{PART}: unreadable: {f}"));
             }
             commands.insert_resource(targets);
-            commands.insert_resource(Loaded(m, settings, places));
+            commands.insert_resource(Loaded(m, settings, places, effects));
         }
         Err(e) => {
             // No scripts is not fatal: the level plays without them.
@@ -485,12 +503,13 @@ fn build(
     paths: Res<GamePaths>,
     audio: Option<ResMut<Assets<bevy::audio::AudioSource>>>,
     mut preload: MessageWriter<rc_effects_plugin::PreloadEffect>,
+    current: Res<CurrentLevel>,
     log: Res<GameLog>,
 ) {
     let (Some(loaded), Some(movers)) = (loaded, movers) else {
         return;
     };
-    let Loaded(map, settings, places) = &*loaded;
+    let Loaded(map, settings, places, placed_effects) = &*loaded;
     let mut director = Director::new(map, &movers.movers.triggers, settings.clone());
     // Props weapons can break get the game's full damage rules.
     let breakable = breakable.map(|b| b.0.clone()).unwrap_or_default();
@@ -623,6 +642,7 @@ fn build(
         preload.write(rc_effects_plugin::PreloadEffect {
             effect: Some(w.to_string()),
             sound: None,
+            def: None,
         });
     }
     commands.insert_resource(fx_factories::LevelFxFactories::new(fx));
@@ -631,26 +651,28 @@ fn build(
     for line in shakes.describe() {
         log.line(line);
     }
-    // Emitters placed in the map (geo_01a's dust under the landing
-    // gunship): found by their class, their effects read now.
-    let emitters = match rc_effects::read::Library::open(&paths.game_data()) {
-        Ok(lib) => placed_emitters::read(map, &|c: &str| lib.is_emitter(c)),
+    // Effects placed in the map (geo_01a's dust under the landing
+    // gunship, fires, steam): read with the map in `begin`, each with the
+    // map's own copies of its emitters, made ready now.
+    let map_name = current.map.as_deref().unwrap_or("map");
+    let emitters = match placed_effects {
+        Ok(p) => placed_emitters::read(map, map_name, p),
         Err(e) => {
             log.line(format!(
-                "{PART}: effect packages not read ({e}); no placed emitters"
+                "{PART}: effect packages not read ({e}); no placed effects"
             ));
             Vec::new()
         }
     };
     placed_emitters::log_list(&emitters, &log);
-    let mut classes: Vec<&str> = emitters.iter().map(|e| e.class.as_str()).collect();
-    classes.sort_unstable_by_key(|n| n.to_ascii_lowercase());
-    classes.dedup_by_key(|n| n.to_ascii_lowercase());
-    for c in classes {
-        preload.write(rc_effects_plugin::PreloadEffect {
-            effect: Some(c.to_string()),
-            sound: None,
-        });
+    for e in emitters.iter().filter(|e| !e.hidden) {
+        if let Some(d) = &e.def {
+            preload.write(rc_effects_plugin::PreloadEffect {
+                effect: Some(e.key.clone()),
+                sound: None,
+                def: Some(d.clone()),
+            });
+        }
     }
     commands.insert_resource(placed_emitters::LevelEmitters::new(emitters));
     commands.insert_resource(LevelScript {
@@ -737,7 +759,10 @@ fn run(
         MessageWriter<rc_game_core::ShowHint>,
         MessageWriter<tracker::TrackerAsk>,
     ),
-    mut hud: MessageWriter<HudMessage>,
+    (mut hud, mut title_cards): (
+        MessageWriter<HudMessage>,
+        MessageWriter<rc_game_core::ShowTitleCard>,
+    ),
     mut damage: MessageWriter<Damage>,
     (restoring, prompts): (Option<Res<RestoringSave>>, Option<Res<InputPrompts>>),
     log: Res<GameLog>,
@@ -1008,6 +1033,29 @@ fn run(
                     ));
                     script.stats.music_cues += 1;
                     music.write(cue);
+                    continue;
+                }
+                // The title card: the game pauses and shows it
+                // (rc_game/src/title_card.rs); this script's next action
+                // waits while the game is paused, as in the original.
+                if call.kind == "showtitlecardscreen" {
+                    let menu_class = call
+                        .action
+                        .text("MenuClass")
+                        .filter(|c| !c.is_empty())
+                        .unwrap_or(TITLE_CARD_MENU)
+                        .to_string();
+                    let args = call.action.text("Args").unwrap_or("").to_string();
+                    log.line(format!(
+                        "{PART}: t={now:.2} {} #{} title card {args:?} ({menu_class})",
+                        call.script, call.index
+                    ));
+                    script.stats.title_cards.push(args.clone());
+                    title_cards.write(rc_game_core::ShowTitleCard {
+                        menu_class,
+                        args,
+                        by: format!("{} #{}", call.script, call.index),
+                    });
                     continue;
                 }
                 if let Some(tag) = tracker::asked(&call.action) {
@@ -1373,6 +1421,10 @@ fn carry_out(
         }
     }
 }
+
+/// The menu `ACTION_ShowTitleCardScreen` opens when the map names none
+/// (the action's `MenuClass` default in the install's CTGame.u).
+const TITLE_CARD_MENU: &str = "XInterfaceCTMenus.CTTitleCardMenu";
 
 /// The HUD parts the scripts blink run their time out (the original adds
 /// the time between drawings of the HUD).

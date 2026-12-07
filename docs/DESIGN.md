@@ -4464,16 +4464,134 @@ and limits its own way; nothing here assumes a flat screen.
 
 **Our reading, not the game's code.** What each action does comes from
 its name, its values in the maps and its class defaults; the classes
-themselves are compiled code we don't read. Not done yet: the player
-riding the gunship (`ACTION_AttachToGunship` to a bone of the
-`BriefingGunship`, whose `GEO01fly` animation carries the camera through
-the sky), drawing what the player holds (`BriefingWeapon`: the baby's and
+themselves are compiled code we don't read. Not done yet: drawing what the player holds (`BriefingWeapon`: the baby's and
 boy's hands, the briefing helmet; for now nothing is drawn), characters brought in by factories during
 a scene (placed ones are the cast, see `rc_cast` below), hiding and
 showing actors that aren't level parts (the hologram text), view shakes,
-the title card, the credits, and the cutscene state in save files (the
+the credits, and the cutscene state in save files (the
 cutscene maps have no checkpoints, so only a quick save mid-scene would
 lose the hold).
+
+### Riding the briefing gunship (`rc_cast`, `rc_game/src/player.rs`)
+
+geo_01briefing's `BriefingGunship0` (ctcharacters.u class
+`BriefingGunship`, a `Vehicles` pawn drawn by `rc_cast`) runs
+`ScriptedSequence4`, whose `ACTION_AttachToGunship` steps hang passengers
+on its bones. From the script text: the step acts only when the
+script's pawn is a `BriefingGunship`; it takes the first actor with
+`AttachActorTag` (the player's tag is `PlayerCommando`) and calls
+`AttachPassenger` (`bAttach`, class default true) or `DetachPassenger`.
+`AttachPassenger` turns off the passenger's collision and physics and
+`bAlignBottom`, `AttachToBone`s it, and sets `RelativeLocation` and
+`RelativeRotation` from `LocationOffset` and `RotationOffset`. The
+gunship's `Trigger` plays its `BriefingAnim` (the map's `GEO01fly`), so the
+level event `BriefingGunship` starts its flight, and the animation's
+notifies send `DoorSlam` (7.67 s) and `StartCameraShake` (13.33 s).
+
+What the engine does with an attached actor is compiled code, read
+locally from Engine.dll (decompiled for reference, nothing committed):
+`AActor::UpdateAttachments` places it at its relative place and turn
+taken through the bone's coordinates (`carried_at`, with UE2's rotation
+matrix), and `APlayerController::UpdateRotation`, for a pawn with a base
+and a bone, keeps the look as the controller's own relative rotation
+(starting at 0, which nothing set), clamps it with the view limits
+(`Min/MaxPlayerYaw/Pitch`, the cutscene's `HeldView`) and the pitch range
+-16384..18000, and makes the view the relative look times the pawn's
+rotation. The camera stays at the pawn's place plus `EyeHeight` straight
+up (engine.u's `CalcFirstPersonView` and `Pawn.EyePosition`).
+
+In the port the scripts part sends `CharacterAct::AttachPassenger` to the
+gunship; `rc_cast` keeps the riders and works out each one's place from
+the bone every frame (`carry_riders`): cast members are drawn there from
+their model's origin, and the player gets `rc_game_core::Riding`, which
+`player.rs` uses for the body and the view (the view is put where the
+gunship holds the body this frame, `place_camera` runs after
+`rc_cast::CastView`, so the cabin doesn't run ahead of the camera).
+
+**Leaving the Venator.** `GEO01fly` is marked for root motion (see the
+Move bone rule below), and the gunship is a pawn, so the original's
+`physRootMotion` moves the gunship itself along the move bone: down the
+launch shaft (about 130,000 units down by 20 s) and out over the battle.
+`animate_cast` does the same for cast pawns (`RootStart`, `root_moved`),
+and the riders follow the bone wherever that takes it. The escort
+`GunshipHigh0` plays vehicles.ukx's `GEO01fly` the same way; its notifies
+send `GunshipDoorOpen` (24 s), `HitColumn` and the fireball, so in the
+port as in the original those come while the two ships are out over the
+battle, not in the hangar. The briefing gunship's own door flap bones
+don't move in `GEO01fly`.
+
+Other actors on the passenger list are carried as a base when they
+aren't characters (`Passenger::Base`): `carry_riders` sends
+`rc_game_core::BaseCarried` with where the bone holds it (place and
+Unreal rotator), and the movers part puts the mover with that tag or
+name there (`Mover::carry_to`), as `AActor::UpdateAttachments` does for
+an actor on a bone. `GunshipAttachMover` (Mover0) is the base, by
+`AttachTag`, of the cabin's six `TriggerLight`s, the `BlackoutBox`
+static mesh and three effects (`Steam_Jet3`, `Holo_Glow_V9`,
+`Holo_Flash2`). Anything riding a mover moves rigidly with it, as
+`ULevel::MoveActor` moves a base's attached actors: lights and static
+meshes carry `rc_level_viewer::draw::RidesOn` and the movers part's
+`place_riders` moves them by the mover's move from where it was built
+(a static mesh with an `AttachTag` is drawn as a part of its own,
+`rc_level::scripts::attached_meshes`); placed effects ride by the
+placed-effects part's own rule (`placed_emitters::ride`, which reads
+the mover's pose). This works for every mover in every map, not only
+the gunship's.
+
+**The cabin's lighting script.** The cabin lights are gameplay.u
+`TriggerLight`s, switched by level events by their `Tag`
+(`rc_level_viewer::lighting::SwitchedLight`, run by
+`rc_scripts_plugin::trigger_lights`, from the class's script text:
+`BeginPlay`, `Tick`, and the states `TriggerTurnsOn`, `TriggerTurnsOff`,
+`TriggerToggle`, `TriggerControl`, `TriggerPound`; the class sets none of
+`ChangeTime`, `bInitiallyOn`, `bDelayFullOn` itself, so unset means 0 or
+false). In geo_01briefing `ScriptedTrigger5` closes the `BlackoutBox`
+around the cabin and sends `blueLight` (the three blue lights,
+`TriggerTurnsOff`, go out), so the drop down the shaft is dark; at 19 s
+it opens the box and sends `GunshipSlitLight` (on); `GunshipDoorOpen`
+sends `GunshipHotlight` (`TriggerTurnsOn`, `ChangeTime` 1 with
+`bDelayFullOn`: dark for a second, then full); `AdvisorGlow` and
+`HideAdvisor` toggle `AdvisorLight`. `ACTION_SetHidden` on an effect's
+tag shows or hides it (`placed_emitters::hide`; the advisor's glow
+`Holo_Glow_V1` is hidden in the map and shown when he appears). A hidden
+effect still runs and only isn't drawn
+(`rc_effects_plugin::CarrierHidden`): engine.dll's `AEmitter::Tick` only
+stops for an actor being deleted. `CoreshipHologram`, `CanyonHologram`,
+`HoloLight`, `CloneLight` and `CloneLight2` are tags no actor in the map
+has, so those steps carry nothing (the log says so). The cast takes
+orders even while play is paused: the attach steps come in the frame the
+title card pauses play. Not done: root motion for actors that aren't
+cast pawns (none in this map), riding and the lights' switch states in
+save files, and the original's `DrawScale` handling in
+`AttachToBone` (the gunship's `DrawScale` is 1, so it changes nothing
+here). `StartGlow`, `StopGlow` and `StartGunshipInteriorLight` are events
+no game file sends.
+
+### The title card (`rc_menus::titlecard`, `rc_game/src/title_card.rs`)
+
+geo_01briefing's `ScriptedTrigger14` runs `ACTION_ShowTitleCardScreen`
+(`MenuName` XInterfaceCTMenus.CTTitleCardMenu, `Args` "GEO_TitleCard").
+The scripts part sends it as `rc_game_core::ShowTitleCard`; the shell
+pauses play and opens the menu on the `title_card` page, drawn from the
+original class (`[pages.title_card]` in `data/ui/original_menus.toml`).
+Pausing stops the scripts, so the trigger's next step (`WaitForTimer 2`)
+only runs once the card has closed, as in the original, where the menu
+pauses the level.
+
+What the card shows is the card's own file in the install,
+`GameData/System/geo_titlecard.int`, section `[TitleCard]`: up to 10
+`TextEntries[i]` with their `Text` and four times (`FadeInStartTime`,
+`FullOnStartTime`, `FadeOutStartTime`, `FadeOutEndTime`), and
+`BackgroundMusic`. The first word of `Args` names the file (the class's
+`HandleParameters`; "RESET" is skipped). Reading stops at the first entry
+with no text, as the class's `Init` does. The class's `Tick` rules
+(`rc_menus::titlecard::Card::step`): the clock adds the frame time; each
+line is hidden before its fade-in and after its fade-out end, fades in
+and out linearly, alpha cut to a whole number; the menu closes once the
+clock passes the last line's fade-out end (40 s for Geonosis). Back does
+nothing (the class has no `HandleInputBack`). The music is the card's
+`BackgroundMusic`, played by `music.rs` while the card shows. If the page
+can't be drawn, a marked placeholder page shows the lines as its notice.
 
 ## The cast: characters no other part owns (`rc_cast`)
 
@@ -4533,16 +4651,22 @@ clips hold it 757 to 850 Unreal units up). engine.dll's
 places a bone whose parent is the move bone without the move bone's own
 travel (found by decompiling engine.dll for reference only; nothing is
 copied into this repository). The travel is used only for actors with
-`Physics` 12 (`PHYS_RootMotion`), whose place follows it
-(`AActor::physRootMotion`). So the cast poses with
+`Physics` 12 (`PHYS_RootMotion`), and for a pawn playing a sequence
+marked for it: `APawn::startNewPhysics` calls `physRootMotion` first in
+every physics but falling, and `USkeletalMeshInstance::GetMoveCoords`
+answers only for a channel that isn't looping, is playing, has a rate,
+is on the move bone and plays a sequence whose `FSkelAnimSeq` flags have
+bit 0 set (`rc_package` reads it as `Sequence::root_motion`). The actor
+then goes to the move bone now, taken back through the move bone at the
+start onto the actor's place at the start (`PostInitAnim`). So the cast poses with
 `rc_model::Model::posed_in_game` and `bone_frame_in_game`
 (`rc_anim::globals_in_game`), unless the actor's `Physics` is 12, which
 keeps the old `posed_local` way. Before this the landing gunship
 (`Physics` 4, flying) was drawn 757 units too high. One effect: the
 gunship's `GunshipAmbushSpiderdroid` clip, which flies it off at the end
-of the level, also only turns it in place now, as the engine rule says
-for a flying actor; nothing found in the files switches it to root
-motion.
+of the level, is marked for root motion, so it now carries the gunship
+away as the engine does. Its landing clip `WarriorIntroGunship` is
+marked too and ends where it started, so the landing place is unchanged.
 
 **What they do.** Each cast member gets `ScriptTags` (its `Tag`, which
 is the class name when the map gives none, as in Unreal, and its
@@ -5178,37 +5302,77 @@ the effect and sends `rc_combat::Explode`.
 per-surface effects (the default material effect is used), and the trails'
 ribbon emitters (not drawn).
 
-### Emitters placed in the map (`rc_scripts_plugin/src/placed_emitters.rs`)
+### Effects placed in the map (`rc_scripts_plugin/src/placed_emitters.rs`)
 
 **From the files.** A map places effects as actors whose class leads,
-through its parents, to engine.u's `Emitter` (`rc_effects::read::Library::is_emitter`).
-geo_01a has 11: the dust the gunship blows up (`REP_Gunship_GroundDust0`),
-fires (`Fire_Medium`), smoke (`SpireBigSmoke`, `WhiteSmoke`), blowing
-dust and floor fog. Each one runs its class's effect (from
-`Properties/cteffects.u`) at its map place and turn from the start of the
-level, for as long as the level lasts (`SpawnEffect::endless`, carried by
-an `EmitterCarrier` entity). None of geo_01a's starts switched off.
+through its parents, to engine.u's `Emitter`
+(`rc_effects::read::Library::is_emitter`), or is `Emitter` itself. The
+campaign's 53 maps with effects place 830 of them, of 65 kinds: fires,
+smoke, steam, sparks, rain, fog, bugs, leaves, shield glows, the dust
+under geo_01a's gunship (`rc_effect_check --maps` counts them).
 
-**What a level event does to it (from engine.dll).** A level event that
-names an emitter's `Tag` calls engine.u's `Emitter.Trigger`, which calls
-each particle emitter's native `Trigger()`. engine.dll (decompiled for
-reference only, nothing copied) shows `UParticleEmitter::execTrigger`
-flipping the emitter's `Disabled` when its `TriggerDisabled` is set
-(engine.u's default, kept by every geo_01a emitter and by the map's own
-copies), and calling `Reset` when `ResetOnTrigger` is set (default off).
-`AEmitter::Tick` and `AEmitter::Render` skip a disabled emitter: its
-particles stop and vanish at once, and come back where they were when a
-second event switches it on. `rc_effects::sim::EffectState::trigger` does
-this, reached through `rc_effects_plugin::TriggerEffect`; the bool order
-that maps the engine's bits to these names is engine.u's own
-`ParticleEmitter` property list. geo_01a's gunship script sends
-`REP_Gunship_GroundDust` as the gunship leaves for the spider droid at
-the end of the level. A placed emitter's effect stays while the level
-lasts, even with every emitter off, as the map's actor does.
+**Each runs the map's own copy.** When a designer places an effect, the
+editor copies the class's emitters into the map (the actor's `Emitters`
+list points at `SpriteEmitter...` objects stored in the map), and they
+are often edited there: 677 of the 830 differ from their class (a vent
+sends 10 particles instead of 20, a `BlankSystem` template is filled in
+per placement), and 24 are plain `Emitter`s built in the map alone. The
+game runs those copies, so `Library::placed_effects` reads them with
+the same reader as the class's (`read::emitter`), and the actor's own
+`SpawnSound`, `AmbientSound`, `LifeSpan`, `bUnlit`, `bHidden` and
+`AutoDestroy` where the map sets them. The level scripts part reads them
+with the map (`begin`), and `build` hands each one to the effects part
+with its definition (`SpawnEffect::def`, kept under the name
+`map.actor`; pictures are shared between copies). Each starts at its map
+place and turn when the level starts, carried by an `EmitterCarrier`
+entity, and stays for the whole level (`SpawnEffect::endless`), even
+with nothing to show, unless it has `AutoDestroy` or a `LifeSpan`.
+Hidden ones (8) aren't shown.
 
-**Not done.** The map's own copies of an emitter's settings (the class's
-are drawn), the actor's `DrawScale` (logged), and keeping which are off
-in save files.
+**Switching on and off (engine.dll, read for reference).** A level event
+naming an effect's `Tag` runs engine.u's `Emitter.Trigger`, which calls
+each part's native `Trigger()`. engine.dll's
+`UParticleEmitter::execTrigger` flips the part's `Disabled` when its
+`TriggerDisabled` is on (engine.u's default), and calls `Reset()` when
+its `ResetOnTrigger` is on (`Reset` sets its live-particle count and
+circular index to 0 and picks a new `InitialDelayRange` wait).
+`AEmitter::Tick` and `AEmitter::Render` both skip a part whose
+`Disabled` is on: it is neither moved nor drawn, so it vanishes at once
+and comes back where it was. `rc_effects::EffectState::trigger` does the
+same; the event reaches the running effect through
+`rc_effects_plugin::TriggerEffect`. 32 placed effects have parts that
+start switched off, waiting for their event.
+
+**The actor's `DrawScale` isn't used while playing (engine.dll).** No
+particle code (every `UParticleEmitter`, `USpriteEmitter`,
+`UMeshEmitter`, `USparkEmitter`, `UBeamEmitter` and `AEmitter` function)
+reads the actor's `DrawScale`; `UParticleEmitter::Scale`, which would,
+is only called by the editor, which wrote the scaled values into the
+map's copies. So it is only logged.
+
+**Riding on something (`AttachTag`, from engine.dll).**
+`UGameEngine::LoadMap`, after every actor's `PostBeginPlay`, goes
+through the level's actors in order and bases each one whose
+`AttachTag` is set on the first other actor whose `Tag` or object name
+is that tag (`SetBase`, with the floor normal (0, 0, 1)). `SetBase`
+keeps the rider's place relative to the base (`RelativeLocation`, the
+difference of the two places) and its turn relative to the base's.
+When the base moves, `ULevel::MoveActor` moves each attached actor that
+isn't on a bone by the base's move plus the swing of its relative place
+by the base's change of turn, and turns it by the base's change of turn
+(rotator added). `placed_emitters::ride` does this each frame from where
+the base was when the level started (`rider_now`, using
+`rc_movers::Motion`); the effect's own turn reaches the effects part on
+the carrier (`rc_effects_plugin::CarrierTurn`). Of the campaign's 98
+riders, 92 ride on movers (`LevelMovers::pose_of_export`), 1 on
+geo_05c's `GunshipHigh` (a cast vehicle; `rc_cast::Cast`, which only
+turns about the vertical) and 5 on `KarmaProp`s (ras_04d's `WakeShip`,
+two geo_05b droid dispensers). The port has no Karma physics, so those
+props never move and their effects stay put. Particles already sent
+stay where they are, apart from `PTCS_Relative` emitters' (as before).
+
+**Not done.** The `Emitter`'s bloom and camera-shake values,
+`AutoReset`, and keeping which parts are off in save files.
 
 ## Mounted turrets (`rc_turrets`, `rc_turrets_plugin`)
 

@@ -58,6 +58,9 @@ pub enum Page {
     /// The end-of-campaign debriefing (`debriefing.rs`). Back does
     /// nothing; only CONTINUE leaves it.
     Debriefing,
+    /// A campaign's title card (`title_card.rs`): it closes by itself;
+    /// back does nothing.
+    TitleCard,
     /// A level's hint screen (`hints.rs`). Back does nothing; CONTINUE
     /// WITH HINTS or CONTINUE WITHOUT HINTS leaves it.
     Hint,
@@ -207,13 +210,16 @@ impl Plugin for MenuPlugin {
                 OnEnter(Play::Paused),
                 |mut m: ResMut<Menu>,
                  d: Res<crate::debriefing::Debriefing>,
+                 t: Res<crate::title_card::TitleCards>,
                  h: Res<crate::hints::Hints>,
                  l: Res<crate::loading_screen::LoadingDone>| {
-                    // A level's debriefing and hint screens pause play too,
+                    // A level's debriefing, title card and hint screens pause play too,
                     // and so does a briefing loading screen once its level
                     // is in.
                     m.reset(if d.showing.is_some() {
                         Page::Debriefing
+                    } else if t.showing.is_some() {
+                        Page::TitleCard
                     } else if h.showing.is_some() {
                         Page::Hint
                     } else if l.waiting {
@@ -373,6 +379,9 @@ pub fn items(
             "DEBRIEFING (PLACEHOLDER)".into(),
             vec![it("Continue", Cmd::Continue)],
         ),
+        // Marked: the original page couldn't be drawn. The lines on screen
+        // now are shown as the notice under the title; it closes by itself.
+        Page::TitleCard => ("TITLE CARD (PLACEHOLDER)".into(), vec![]),
         // Marked: the original page couldn't be drawn. The hint's text is
         // shown as the notice under the title.
         Page::Hint => (
@@ -493,9 +502,15 @@ fn navigate(
         menu.dirty = true;
     }
     let back = actions.just_pressed(Action::MenuBack);
-    let cmd = if back && matches!(menu.page, Page::Debriefing | Page::Hint | Page::LoadingDone) {
-        // Only CONTINUE leaves the debriefing, only its two buttons a hint
-        // screen, and only START a loaded briefing, as in the original.
+    let cmd = if back
+        && matches!(
+            menu.page,
+            Page::Debriefing | Page::TitleCard | Page::Hint | Page::LoadingDone
+        )
+    {
+        // Only CONTINUE leaves the debriefing, the title card closes by
+        // itself, only its two buttons leave a hint screen, and only START
+        // a loaded briefing, as in the original.
         None
     } else if back {
         Some(Cmd::Back)

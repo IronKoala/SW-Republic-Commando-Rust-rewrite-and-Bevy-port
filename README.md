@@ -783,6 +783,16 @@ copy of the game.
   opening briefing, Republic gunships and Geonosian fighters fly over the
   arena, and battle explosions go off near you. 397 such spawners on 55
   maps. Their on/off state is kept in save files.
+- **Effects placed in the maps (since 2026-11-12, tested in the cloud
+  only, not on Windows or by playing).** The fires, smoke, steam, sparks,
+  rain, fog, bugs and glows the maps place (830 in 53 maps) now run where
+  the map puts them, each with the map's own edited copy of the effect (677
+  of them differ from the effect's class) and its own sounds. Level events
+  switch them off and on the way the original engine does. Effects that
+  ride on something (98, such as a droid dispenser's thrusters or a
+  ship's engine glow) move and turn with it, as in the original; the 5
+  that ride on loose physics props stay put, since those props don't
+  move in the port yet.
 - **Projectile spawners (since 2026-11-11, tested in the cloud only, not
   on Windows or by playing).** The maps' `ProjectileFactory` actors now
   run too: in geo_01a the air bombardment falls on the arena and the
@@ -878,8 +888,19 @@ copy of the game.
   when the projector's throw animation reaches its "start the briefing"
   moment, and let the player go at their end, as in the original (since
   2026-11-10; checked in the cloud from the log, not by playing). Not done yet:
-  riding the gunship in briefings, drawing the baby's and boy's hands, characters brought in during a scene, the title card,
-  the credits, and the logo videos. Holograms shimmer and flicker like
+  drawing the baby's and boy's hands, characters brought in during a scene,
+  the credits, and the logo videos. In the Geonosis briefing you ride the
+  gunship with Delta 62 and the clone advisor's hologram, your view turning
+  with it, and its flight sends the door slam and camera shake events
+  (since 2026-11-12); since 2026-11-13 it drops out of the Venator's
+  hangar and flies over the battle, as the original moves it along its
+  animation, with its whole cabin (lights, blackout box, steam, the
+  advisor's glow) and the cabin lights switching on and off on the
+  script's cue; anything riding a door or lift by `AttachTag` now moves
+  with it in every map (checked in the cloud, not yet on Windows). The title card before Geonosis
+  ("WAR HAS COME TO THE GALAXY...") shows on the original page with its
+  own lines, timing and music, pausing play until it ends (since
+  2026-11-12; checked in the cloud, not yet on Windows). Holograms shimmer and flicker like
   the original's (edges fade, a speckle that jumps about, brightness
   flicker, now and then a squash in height), and the briefing holograms
   wear their hologram skins; checked in the cloud, not yet looked at on
