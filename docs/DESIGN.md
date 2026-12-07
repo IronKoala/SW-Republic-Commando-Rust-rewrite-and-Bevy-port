@@ -4088,8 +4088,8 @@ down both sides (5, 22, 112 x 432 from `CloneVisorIcons` 0, 0 to 142,
 442, mirrored at 795), the short pieces at the top (106, 22, 86 x 19,
 mirrored at 694) and the compass strip between them (194, 25, 414 x 11,
 `CompassGraphic` repeated). White at 130 while health is high, else the
-health colour (165 at level 2, 150 below; the original pulses that, not
-done). The compass slides with the way you face: the picture's offset is
+health colour (165 at level 2; below half it pulses, `150 + 105 *
+sin(2.5 t)^2`, `alpha_with = "frame_pulse"`). The compass slides with the way you face: the picture's offset is
 the yaw (0..65535) times 0.0001, followed at 3 per second
 (`original_hud::compass_follow`); `scroll = "compass"` on an element
 slides its picture, which repeats (`rc_menus::hud` `tiles`). Group
@@ -4103,10 +4103,80 @@ premultiplied see-through material. So the HUD bends with the glass and
 what lies past the glass's edge isn't seen. The parts not on the glass
 (crosshair, pickup line) are drawn on the screen as before.
 
-Not done yet: the pulsing (squad mates down, no grenades, low health),
-the arrow round each squad panel pointing to that mate, the timer ring
-while a mate works on something, which order uses which picture (ours),
-the shield bars.
+**The shield bars** (Engine.dll `UHelmet::DrawHUD`, right after the
+compass; every number in `data/ui/hud.toml`): along the bottom edge on
+both sides, a faint back, an end and its foot in white, then the bright
+fill in (200, 200, 200) with an outer cap riding on its edge and an inner
+cap. The fill is a few texels of `CloneVisorIcons` stretched over
+whatever width is left (`fill_stretch`), 4 shorter than its share
+(`fill_inset`), and empties from the screen's edge toward the middle; the
+outer cap rides along (`slide_with`). When the shields drop, the bars
+flash for `ShieldFlashDuration` (0.5 s): they swell `int(left * 6)` up
+and down (`grow_with = "shield_hit"`) and the white parts lose `int(left
+/ 0.5 * 155)` of their green and blue unless the shields are charging
+(`redden_with`). Over each fill the original draws its solid band again
+(Engine.dll 0x10432489 to 0x10432821): the same fill, outer cap and inner
+cap, 2 toward the middle, 7 lower and 9 shorter, from texels 191-204 of
+the fill, in the backs' white (red in a hit flash). Together they make
+one smooth bright band. `original_hud::shield_flash` keeps that clock, as the
+original's `LastShield` and `ShieldFlashTime`. A thin strip across the
+top of the glass is drawn in the same colour.
+
+**See-through HUD pictures over the world** (`gpu::Variant::OverScene`):
+the menus' pictures get their alpha lowered so Bevy's linear-light
+blending matches the original over black. The HUD is drawn over the 3D
+world instead, where that made faint pictures (the visor frame: 25% see
+through became 5%) almost vanish, so the HUD keeps the original's alpha
+as it is. Over mid-tone ground that is within a few percent of the
+original; over dark ground it is a little brighter.
+
+**The helmet's start-up sequence** (Engine.dll `UHelmet::DrawHUD`, the
+Helmet defaults in engine.u; `rc_game/src/helmet_start.rs`): the helmet
+keeps `InitTime`, which runs with the level's clock while any phase has
+not ended (and only while the HUD is drawn, since all of this is inside
+`DrawHUD`). From `HealthInitStart` 1.0 to `HealthInitEnd` 3.0 the line
+`HealthInitText` ("SCANNING HEALTH") shows and the health meters fill
+from empty in a straight line (`fill = "health_meter"`); from 3.25 to
+5.25 "CHARGING SHIELDS" and the shield bars fill; from 5.5 to 7.5 "INIT
+SQUAD LINK", only with squad mates, and squad panel *i* stays away until
+`(end - start) / 4 * (i - 1)` is no longer above `(InitTime - start) / i`,
+then blinks (`sin(5 t) * 200 + 55`) until the phase ends. Before its phase
+a bar is empty. The line is drawn centred on (400, 503) of the page in
+OrbitBold15, (164, 200, 208), with opacity `int((sin(10 t) + 1) * 128)`
+kept as a byte. A new level or a loaded game (the level's clock going
+back) starts the sequence again.
+
+**The shield charging sounds** (same code; sounds from Properties.u
+`CTHUDDefaults`): from the bars as drawn this frame (`s`, the start-up
+fill included) and last frame (`LastShield`): when `s` is below 1 and
+rising and the sound isn't on, `ShieldRecharging`
+(`GEN_Sound.Interface.int_GEN_shieldChrgUp_01`) starts; when `s` reaches 1
+or falls while it is on, it stops with a 0.5 s fade and `ShieldCharged`
+(`int_GEN_sqdRevivFull_01`) plays; otherwise, if it is on, it stops at
+once. Dead or down stops it at once. Volume and pitch come from each
+sound's AudioParams (`int_GEN_shieldChrgUp_01` plays at half volume and
+half pitch). Ours: the 0.5 s fade is a straight line (the engine's fade
+curve is in the sound driver, not read).
+
+**The tactical visor's arcs and ring** (Engine.dll
+`UHelmet::DrawTacticalVisionMode`, drawn on the glass page while the visor
+is in tactical mode, the normal combat visor): four arcs of
+`HUDTextures.Icons.TacticalLine` at (47, 118) (mirrored), (721, 118), and
+the same two flipped with their bottoms at 416, white at opacity 92. Each
+time tactical mode starts they grow in over 2 seconds (`fill =
+"tactical"`, new `flip`). `TacticalGraphic` is centred on (100, 140) and
+turns clockwise half a turn a second (`spin_with = "tactical"`; the
+rotation is `DrawRotatedIcon`'s, checked by running it in an emulator).
+These are the bright white arcs on the sides of the original's
+screenshots.
+
+Not done yet: the pulsing (squad mates down, no grenades, low health), the arrow round each squad panel pointing to that
+mate, the timer ring while a mate works on something, which order uses
+which picture (ours), the start-up line giving way to the visor mode's
+name while that shows, the tactical mode's markers for squad mates off
+screen, the red hit-direction arcs (`HUD_Hit2`, in `DrawHelmet`) and the
+health charging sounds. The shield parts blink with `blink =
+"shields"`.
 
 ## Controllers, gyro and the Panini view (`rc_pads`, `rc_panini`)
 
