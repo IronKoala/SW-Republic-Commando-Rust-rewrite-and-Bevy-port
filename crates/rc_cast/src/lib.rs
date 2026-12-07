@@ -48,9 +48,9 @@ use rc_anim::Clip;
 use rc_combat::{Died, Health, Hittable};
 use rc_game_core::units::{to_bevy, to_unreal, UU_PER_UNIT};
 use rc_game_core::{
-    playing, BaseCarried, CharacterAct, CharacterOrder, CharacterOrderDone, CurrentLevel, GameLog, GamePaths,
-    GameSet, GameState, Passenger, Player, PlayerCamera, RaiseEvent, Riding, ScriptEvent,
-    ScriptTags,
+    playing, BaseCarried, CharacterAct, CharacterOrder, CharacterOrderDone, CurrentLevel, GameLog,
+    GamePaths, GameSet, GameState, Passenger, Player, PlayerCamera, RaiseEvent, Riding,
+    ScriptEvent, ScriptTags,
 };
 use rc_model::NotifyTrigger;
 use rc_model::{Model, ModelSpec};
@@ -143,6 +143,9 @@ pub struct CastPlan {
     pub bases: HashMap<String, ([f32; 3], f32)>,
     /// Members a factory makes that have been made (by index).
     pub made: Vec<usize>,
+    /// gameplay.u's `AnimNotify_ShakeView` defaults, for what a shake
+    /// notify in an animation leaves unset.
+    pub shake_defaults: rc_model::NotifyShake,
 }
 
 pub use rc_effects_plugin::held::{HeldModel, WEAPON_BONE};
@@ -250,9 +253,10 @@ fn load_cast(
             let level = rc_level::actors::read_level(&pkg, &d).map_err(|e| e.to_string())?;
             let scripts = rc_level::scripts::read(&pkg, &d, &level);
             let skins = read::map_skins(&pkg, &d, &scripts.actors);
-            Ok((scripts, skins))
+            let places = rc_level::scripts::places(&pkg, &d, &level);
+            Ok((scripts, skins, read::places(&places)))
         });
-    let (scripts, map_skins) = match read {
+    let (scripts, map_skins, places) = match read {
         Ok(s) => s,
         Err(e) => {
             log_line(&log, format!("can't read {}: {e}; no cast", path.display()));
@@ -262,8 +266,10 @@ fn load_cast(
     let (Some(lib), Some(meshes)) = (cache.classes.clone(), cache.meshes.clone()) else {
         return;
     };
-    let (mut members, notes) = read::find_cast(&scripts.actors, &lib, &meshes, &file, &map_skins);
+    let (mut members, notes) =
+        read::find_cast(&scripts.actors, &lib, &meshes, &file, &map_skins, &places);
     plan.bases = read::bases(&scripts.actors);
+    plan.shake_defaults = shake_defaults(&lib);
     for n in notes {
         log_line(&log, n);
     }
@@ -271,7 +277,8 @@ fn load_cast(
     let mut notes = Vec::new();
     let made = read::factory_vehicles(&scripts.actors, &lib, &mut notes);
     let (made_actors, factory_tags): (Vec<_>, Vec<_>) = made.into_iter().unzip();
-    let (made_members, more) = read::find_cast(&made_actors, &lib, &meshes, &file, &HashMap::new());
+    let (made_members, more) =
+        read::find_cast(&made_actors, &lib, &meshes, &file, &HashMap::new(), &places);
     for n in notes.into_iter().chain(more) {
         log_line(&log, n);
     }
@@ -402,6 +409,10 @@ enum Goal {
         to: [f32; 3],
         walk: bool,
         face: Option<f32>,
+        /// Walks the floor (`PHYS_Walking` with the level's solids): its
+        /// height follows the ground and the end point's height is not
+        /// taken. Patrols move this way; script moves end on the point.
+        on_floor: bool,
     },
     MoveToPlayer {
         tolerance: f32,
@@ -449,6 +460,8 @@ pub struct Cast {
     died_at: Option<f32>,
     /// Its patrol, when it has one (see [`patrol`]).
     patrol: Option<PatrolRun>,
+    /// `CollisionRadius`, Unreal units (for walking the floor).
+    radius: f32,
     /// A `BriefingGunship`'s `BriefingAnim`, played when a level event
     /// triggers it.
     briefing_anim: Option<String>,
@@ -828,10 +841,12 @@ fn spawn_member(
         trigger: m.prop_trigger.clone(),
         life: m.life.clone(),
         died_at: None,
-        patrol: m
-            .patrol
-            .clone()
-            .map(|p| PatrolRun::new(p, m.shutdown, index as u32 + 1)),
+        patrol: m.patrol.clone().map(|p| {
+            let mut run = PatrolRun::new(p, m.shutdown, index as u32 + 1);
+            run.can_run = m.can_run;
+            run
+        }),
+        radius: m.radius,
         briefing_anim: m.briefing_anim.clone(),
         riders: Vec::new(),
         carrying: Vec::new(),
@@ -1043,6 +1058,7 @@ fn follow_orders(
                     to: *to,
                     walk: *walk,
                     face: *face,
+                    on_floor: false,
                 };
             }
             CharacterAct::MoveToPlayer { tolerance } => {
@@ -1273,6 +1289,87 @@ fn turn_toward(yaw: f32, want: f32, step: f32) -> f32 {
     yaw + d.clamp(-step, step)
 }
 
+/// How far a walking body looks up and down for the floor each step,
+/// Unreal units (engine.dll's walking physics steps up to `MaxStepHeight`;
+/// a walker crossing open ground moves a few units a frame, so this only
+/// needs to cover the ground's rise and fall over one step).
+const FLOOR_REACH: f32 = 200.0;
+
+/// Where the middle of a walking body of `radius` and `half_height` (its
+/// collision cylinder, taken as a box as `rc_movement` does) rests on the
+/// floor under `at`: its new height, or `None` when it starts inside a
+/// solid or no floor is within reach.
+fn floor_under(
+    world: &(dyn rc_movement::World + Send + Sync),
+    at: [f32; 3],
+    radius: f32,
+    half_height: f32,
+) -> Option<f32> {
+    let extent = rc_movement::Vec3::new(radius, radius, half_height);
+    let top = at[2] + FLOOR_REACH;
+    let bottom = at[2] - FLOOR_REACH;
+    let start = rc_movement::Vec3::new(at[0], at[1], top);
+    let end = rc_movement::Vec3::new(at[0], at[1], bottom);
+    match world.sweep(extent, start, end) {
+        Some(h) if !h.start_solid => Some(top + (bottom - top) * h.time),
+        _ => None,
+    }
+}
+
+/// gameplay.u's `AnimNotify_ShakeView` class defaults (`ShakeRadius`
+/// 500, ...), every value filled in.
+fn shake_defaults(lib: &rc_package::class_library::ClassLibrary) -> rc_model::NotifyShake {
+    use rc_package::class_library::DefaultValue;
+    let d = lib.defaults("AnimNotify_ShakeView");
+    let three = |n: &str| match d.get(n).map(|e| &e.value) {
+        Some(DefaultValue::Raw(b)) if b.len() >= 12 => {
+            Some([0, 4, 8].map(|i| [b[i], b[i + 1], b[i + 2], b[i + 3]]))
+        }
+        _ => None,
+    };
+    rc_model::NotifyShake {
+        radius: d.number("ShakeRadius"),
+        mag: three("ShakeMag").map(|v| v.map(f32::from_le_bytes)),
+        rotation_mag: three("ShakeRotationMag").map(|v| v.map(i32::from_le_bytes)),
+        in_time: d.number("InTime"),
+        sustain_time: d.number("SustainTime"),
+        out_time: d.number("OutTime"),
+        frequency: d.number("Frequency"),
+    }
+}
+
+/// gameplay.u's `AnimNotify_ShakeView.NotifyScript`: the player's view
+/// shakes when they are within `ShakeRadius` of the actor playing the
+/// animation, scaled by their distance over the radius (as the script
+/// has it: the shake grows toward the edge of the radius, and is nothing
+/// right at the actor). `distance` is from the player's pawn to the actor,
+/// Unreal units. `None` when the player is too far.
+fn notify_shake_view(
+    n: &rc_model::NotifyShake,
+    d: &rc_model::NotifyShake,
+    distance: f32,
+    by: String,
+) -> Option<rc_game_core::ShakeView> {
+    let radius = n.radius.or(d.radius).unwrap_or(0.0);
+    if distance > radius {
+        return None;
+    }
+    let f = distance / radius;
+    let mag = n.mag.or(d.mag).unwrap_or([0.0; 3]);
+    let rot = n.rotation_mag.or(d.rotation_mag).unwrap_or([0; 3]);
+    Some(rc_game_core::ShakeView {
+        in_time: n.in_time.or(d.in_time).unwrap_or(0.0),
+        sustain_time: n.sustain_time.or(d.sustain_time).unwrap_or(0.0),
+        out_time: n.out_time.or(d.out_time).unwrap_or(0.0),
+        offset: mag.map(|m| m * f),
+        // `ShakeView(..., ShakeRotationMag.Yaw * F, ShakeRotationMag.Pitch * F, ...)`.
+        yaw_mag: rot[1] as f32 * f,
+        pitch_mag: rot[0] as f32 * f,
+        frequency: n.frequency.or(d.frequency).unwrap_or(0.0),
+        by,
+    })
+}
+
 /// Walk, run, turn and wait as the scripts asked.
 fn move_cast(
     time: Res<Time>,
@@ -1280,6 +1377,7 @@ fn move_cast(
     mut cast: Query<&mut Cast>,
     player: Query<&Transform, With<Player>>,
     mut done: MessageWriter<CharacterOrderDone>,
+    collision: Option<Res<rc_game_core::LevelCollision>>,
     log: Option<Res<GameLog>>,
 ) {
     let dt = time.delta_secs();
@@ -1301,7 +1399,7 @@ fn move_cast(
         // One carried on a bone has no physics of its own (`SetPhysics(PHYS_None)`).
         let target = match &goal {
             _ if c.ride.is_some() => None,
-            Goal::MoveTo { to, walk, face } => Some((*to, *walk, ARRIVED, *face)),
+            Goal::MoveTo { to, walk, face, .. } => Some((*to, *walk, ARRIVED, *face)),
             Goal::MoveToPlayer { tolerance } => {
                 player.map(|p| (p, false, tolerance.max(ARRIVED), None))
             }
@@ -1316,8 +1414,13 @@ fn move_cast(
                 }
                 // A character walking to a point ends on it, height and all
                 // (the original's pawn would have walked the floor there).
-                if matches!(goal, Goal::MoveTo { .. }) {
-                    c.location = to;
+                match goal {
+                    Goal::MoveTo { on_floor: true, .. } => {
+                        c.location[0] = to[0];
+                        c.location[1] = to[1];
+                    }
+                    Goal::MoveTo { .. } => c.location = to,
+                    _ => {}
                 }
                 finished = true;
             } else {
@@ -1326,7 +1429,15 @@ fn move_cast(
                 let dz = to[2] - c.location[2];
                 c.location[0] += (to[0] - c.location[0]) * k;
                 c.location[1] += (to[1] - c.location[1]) * k;
-                c.location[2] += dz * k;
+                let on_floor = matches!(goal, Goal::MoveTo { on_floor: true, .. });
+                match collision.as_ref().filter(|_| on_floor) {
+                    Some(w) => {
+                        if let Some(z) = floor_under(&*w.0, c.location, c.radius, c.half_height) {
+                            c.location[2] = z;
+                        }
+                    }
+                    None => c.location[2] += dz * k,
+                }
                 let want = (to[1] - c.location[1]).atan2(to[0] - c.location[0]);
                 c.yaw = turn_toward(c.yaw, want, TURN_RATE * dt * 2.0);
                 c.moving = Some(walk);
@@ -1428,6 +1539,45 @@ fn patrols(
         // cost a frame each.
         for _ in 0..8 {
             match run.goals.front().cloned() {
+                Some(Step::Goto { to, walk }) => {
+                    if !run.started {
+                        run.started = true;
+                        log_line(
+                            &log,
+                            format!(
+                                "t={:.2} {} patrol {} to ({:.0}, {:.0}, {:.0}), {:.0} uu away",
+                                c.time,
+                                c.name,
+                                if walk { "walks" } else { "runs" },
+                                to[0],
+                                to[1],
+                                to[2],
+                                dist2d(c.location, to)
+                            ),
+                        );
+                        c.scripted = None;
+                        c.goal = Goal::MoveTo {
+                            to,
+                            walk,
+                            face: None,
+                            on_floor: true,
+                        };
+                        break;
+                    }
+                    // `move_cast` sets it standing once it is there (or a
+                    // script sent it elsewhere).
+                    if matches!(c.goal, Goal::MoveTo { on_floor: true, .. }) {
+                        break;
+                    }
+                    run.goal_done();
+                }
+                Some(Step::TurnTo(want)) => {
+                    c.yaw = turn_toward(c.yaw, want, TURN_RATE * dt);
+                    if (turn_toward(c.yaw, want, 0.01) - c.yaw).abs() >= 0.01 {
+                        break;
+                    }
+                    run.goal_done();
+                }
                 Some(Step::Wait(secs)) => {
                     run.waited += dt;
                     if run.waited + 1e-6 < secs {
@@ -1689,10 +1839,16 @@ fn animate_cast(
     mut cast: Query<(Entity, &mut Cast, &InheritedVisibility, &mut Transform)>,
     mut held: Query<&mut Transform, Without<Cast>>,
     player: Query<&GlobalTransform, With<PlayerCamera>>,
+    pawn_at: Query<&GlobalTransform, With<Player>>,
     meshes: Option<ResMut<Assets<Mesh>>>,
     mut raise: MessageWriter<RaiseEvent>,
+    mut shake: MessageWriter<rc_game_core::ShakeView>,
     log: Option<Res<GameLog>>,
 ) {
+    let player_at = pawn_at.single().ok().map(|t| {
+        let p = to_unreal(t.translation());
+        [p.x, p.y, p.z]
+    });
     let Some(mut meshes) = meshes else {
         return;
     };
@@ -1781,6 +1937,37 @@ fn animate_cast(
                             });
                         }
                         NotifyTrigger::SelfTrigger => self_trigger = true,
+                    }
+                }
+                for n in look.model.shakes_between(&k.name, from, to) {
+                    let Some(p) = player_at else {
+                        continue;
+                    };
+                    let d = location
+                        .iter()
+                        .zip(p)
+                        .map(|(a, b)| (a - b).powi(2))
+                        .sum::<f32>()
+                        .sqrt();
+                    let by = format!("{name_of} animation {}", k.name);
+                    match notify_shake_view(&n, &plan.shake_defaults, d, by) {
+                        Some(s) => {
+                            log_line(
+                                &log,
+                                format!(
+                                    "{name_of} animation {} shakes the view ({d:.0} uu from the player): {s:?}",
+                                    k.name
+                                ),
+                            );
+                            shake.write(s);
+                        }
+                        None => log_line(
+                            &log,
+                            format!(
+                                "{name_of} animation {} shake: the player is {d:.0} uu away, outside its radius",
+                                k.name
+                            ),
+                        ),
                     }
                 }
             }
@@ -2063,6 +2250,65 @@ fn carry_riders(
 mod tests {
     use super::*;
 
+    /// gameplay.u's `AnimNotify_ShakeView.NotifyScript`: nothing outside
+    /// the radius; inside, every amount times distance / radius, and the
+    /// rotation's yaw and pitch passed in that order.
+    #[test]
+    fn an_animation_shake_scales_with_the_players_distance() {
+        let defaults = rc_model::NotifyShake {
+            radius: Some(500.0),
+            mag: Some([5.0, 5.0, 7.0]),
+            rotation_mag: Some([500, 500, 0]),
+            in_time: Some(0.3),
+            sustain_time: Some(2.0),
+            out_time: Some(0.7),
+            frequency: Some(1.0),
+        };
+        let n = rc_model::NotifyShake {
+            radius: Some(2000.0),
+            rotation_mag: Some([100, 40, 0]),
+            ..Default::default()
+        };
+        assert!(notify_shake_view(&n, &defaults, 2500.0, "t".into()).is_none());
+        let s = notify_shake_view(&n, &defaults, 500.0, "t".into()).unwrap();
+        assert_eq!(s.offset, [1.25, 1.25, 1.75]);
+        assert_eq!((s.yaw_mag, s.pitch_mag), (10.0, 25.0));
+        assert_eq!((s.in_time, s.sustain_time, s.out_time), (0.3, 2.0, 0.7));
+    }
+
+    /// A walking body rests on the floor under it, whatever height it had.
+    #[test]
+    fn a_walking_body_rests_on_the_floor() {
+        struct Ground(f32);
+        impl rc_movement::World for Ground {
+            fn sweep(
+                &self,
+                extent: rc_movement::Vec3,
+                start: rc_movement::Vec3,
+                end: rc_movement::Vec3,
+            ) -> Option<rc_movement::world::Hit> {
+                // The box's bottom touches z = self.0 at this point.
+                let at = self.0 + extent.z;
+                if start.z < at {
+                    return Some(rc_movement::world::Hit {
+                        time: 0.0,
+                        normal: rc_movement::Vec3::new(0.0, 0.0, 1.0),
+                        start_solid: true,
+                    });
+                }
+                (end.z <= at).then(|| rc_movement::world::Hit {
+                    time: (start.z - at) / (start.z - end.z),
+                    normal: rc_movement::Vec3::new(0.0, 0.0, 1.0),
+                    start_solid: false,
+                })
+            }
+        }
+        let z = floor_under(&Ground(-8000.0), [0.0, 0.0, -7350.0], 900.0, 600.0).unwrap();
+        assert!((z - -7400.0).abs() < 0.01, "{z}");
+        // Too far below: not found, the height is kept.
+        assert!(floor_under(&Ground(-9000.0), [0.0, 0.0, -7350.0], 900.0, 600.0).is_none());
+    }
+
     #[test]
     fn a_yaw_offset_turns_the_passenger() {
         // A bone along the carrier's own axes: Unreal X, Y, Z are Bevy X,
@@ -2135,10 +2381,16 @@ mod tests {
     fn a_turn_reads_back_as_unreals_rotator() {
         // The cast places a yaw as Bevy's turn about Y by minus the yaw.
         let r = unreal_rotator(Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2));
-        assert!((r[0]).abs() < 0.5 && (r[1] - 16384.0).abs() < 0.5 && r[2].abs() < 0.5, "{r:?}");
+        assert!(
+            (r[0]).abs() < 0.5 && (r[1] - 16384.0).abs() < 0.5 && r[2].abs() < 0.5,
+            "{r:?}"
+        );
         // Pitch up a quarter turn's half (8192): forward rises.
         let q = Quat::from_rotation_z(std::f32::consts::FRAC_PI_4);
         let r = unreal_rotator(q);
-        assert!((r[0] - 8192.0).abs() < 0.5 && r[1].abs() < 0.5 && r[2].abs() < 0.5, "{r:?}");
+        assert!(
+            (r[0] - 8192.0).abs() < 0.5 && r[1].abs() < 0.5 && r[2].abs() < 0.5,
+            "{r:?}"
+        );
     }
 }

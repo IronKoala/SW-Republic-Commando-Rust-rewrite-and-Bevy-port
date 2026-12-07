@@ -306,7 +306,16 @@ pub(crate) fn animate_arms(
     lib: Res<WeaponLibrary>,
     models: Option<Res<ArmsModels>>,
     zoom: Option<Res<Zoom>>,
-    players: Query<(Entity, &Arsenal, &Transform, Has<Dead>), With<Player>>,
+    players: Query<
+        (
+            Entity,
+            &Arsenal,
+            &Transform,
+            Has<Dead>,
+            Has<rc_game_core::Riding>,
+        ),
+        With<Player>,
+    >,
     mut cameras: Query<(Entity, &mut Projection), With<ArmsCamera>>,
     mut pieces: Query<(Entity, &ArmsPieces, &mut Visibility)>,
     mut throws: MessageReader<ThrowGrenade>,
@@ -324,7 +333,7 @@ pub(crate) fn animate_arms(
     ),
     mut sounds: Option<ResMut<ArmsSounds>>,
 ) {
-    let (Some(models), Ok((me, arsenal, body, down)), Ok((camera, mut projection))) =
+    let (Some(models), Ok((me, arsenal, body, down, riding)), Ok((camera, mut projection))) =
         (models, players.single(), cameras.single_mut())
     else {
         throws.clear();
@@ -363,7 +372,12 @@ pub(crate) fn animate_arms(
             (false, false)
         }
     };
+    // A passenger on a gunship's bone has no speed of its own: ctcharacters.u's
+    // `BriefingGunship.AttachPassenger` sets its physics to none and its
+    // `Velocity` to zero, and the arms pick their animation from that
+    // velocity, so the ride itself doesn't make them walk or run.
     let speed = match watch.feet {
+        _ if riding => 0.0,
         Some(was) if dt > 0.0 => {
             let d = body.translation - was;
             Vec2::new(d.x, d.z).length() * rc_game_core::units::UU_PER_UNIT / dt

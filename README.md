@@ -907,7 +907,12 @@ copy of the game.
   animation, with its whole cabin (lights, blackout box, steam, the
   advisor's glow) and the cabin lights switching on and off on the
   script's cue; anything riding a door or lift by `AttachTag` now moves
-  with it in every map (checked in the cloud, not yet on Windows). The title card before Geonosis
+  with it in every map (checked in the cloud, not yet on Windows). Since
+  2026-12-07 the advisor is drawn in the game's own hologram skin and
+  size, the AT-TE walkers and spider droids on the battle plain walk when
+  the ride starts, a shake stored inside the escort gunship's flight
+  animation shakes the view, and the gun arms no longer play walk and run
+  while you ride. The title card before Geonosis
   ("WAR HAS COME TO THE GALAXY...") shows on the original page with its
   own lines, timing and music, pausing play until it ends (since
   2026-11-12; checked in the cloud, not yet on Windows). Holograms shimmer and flicker like

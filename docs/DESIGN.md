@@ -4771,9 +4771,36 @@ event; `PM_Loop` wraps round and so never sends the last stop's event).
 geo_04d's placed flyers have `StartState` `SS_Shutdown`: they stay still
 until an event named by their tag (Dispatcher3's `FighterFlyby01`,
 `GunshipFlyby02`...) triggers them (CTGame.u's `CTBot.Trigger` posts the
-"triggered" stimulus that ends the shutdown). Only patrols whose stops
-name no `Node` are read; walking a patrol isn't done, and such a
-character keeps standing (logged).
+"triggered" stimulus that ends the shutdown).
+
+A stop that names a `Node` first sends the character there (since
+2026-12-07; ctgame.dll's `UStatePatrol::UpdateSelf`, `ACTBot::Run`,
+decompiled locally for reference, nothing committed): it looks at the
+node and goes to it (`GOAL_Goto`), walking unless the stop says
+`RunToNode` and the pawn has `bCanRun` (then running, `GroundSpeed`;
+walking is `GroundSpeed` times the walk ratio); with `OrientToNode` it
+then turns to the node's facing (`GOAL_TurnTo`); then come the pause and
+the animations as above. A patrolling character walks the floor: each
+step its collision box is dropped onto the level's solids
+(`rc_cast` `floor_under`), so it follows the ground instead of sliding in
+a straight line to the node's height. The node is found among all the
+map's actors, path nodes included (`rc_level::scripts::places`). In
+geo_01briefing the four AT-TE walkers and two spider droids sleep
+(`SS_Shutdown`) until the gunship's script sends `VehiclesWalk` (about
+27 s in) and then walk across the battle plain to `PathNode49` and
+`PathNode65` (the spider droids at `SpiderDroidDefaults`' 150 uu/s
+ground speed, walking at half that).
+
+**Shakes inside animations** (since 2026-12-07): an animation's
+`AnimNotify_ShakeView` (gameplay.u) shakes the player's view when the
+animation passes it, if the player's pawn is within `ShakeRadius` of the
+actor playing it. As gameplay.u's `NotifyScript` has it, every amount is
+multiplied by distance / radius (so the shake is strongest at the edge
+of the radius and nothing at the actor), and the rotation's yaw and
+pitch are passed in that order. Values the notify object leaves unset
+come from the class's own defaults, read from gameplay.u at load
+(`rc_model::NotifyShake`, `rc_cast` `notify_shake_view`). The briefing's
+escort gunship's `GEO01fly` carries one.
 
 Three `PawnFactory`s make flyers (geo_04a `GunshipChase` makes a
 `GunshipHigh` and a `GeoFighter`, geo_04d `GunshipFactory00` a

@@ -152,6 +152,12 @@ pub struct CastMember {
     pub root_motion: bool,
     /// Running speed, Unreal units a second (`GroundSpeed`).
     pub ground_speed: f32,
+    /// `CollisionRadius`, Unreal units: the body's width when it walks on
+    /// the floor.
+    pub radius: f32,
+    /// `bCanRun`: a patrol stop's `RunToNode` makes it run (ctgame.dll's
+    /// `ACTBot::Run` only runs a pawn with this set).
+    pub can_run: bool,
     /// Casts a shadow (`bActorShadows`, from the map or the class). Only
     /// characters: in the original only a `Pawn` makes a shadow projector.
     pub shadow: bool,
@@ -193,12 +199,28 @@ pub struct PatrolPoint {
     pub event: Option<String>,
     /// `MakeInvulnerable`.
     pub make_invulnerable: bool,
+    /// `Node`: where it goes first, when the stop names one.
+    pub node: Option<PatrolNode>,
+    /// `RunToNode`: runs there (when its class can run, `bCanRun`) rather
+    /// than walking.
+    pub run_to_node: bool,
+    /// `OrientToNode`: once there, it turns to face the node's way.
+    pub orient_to_node: bool,
+}
+
+/// A patrol stop's `Node`: the map actor it goes to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PatrolNode {
+    pub name: String,
+    /// Its `Location`, Unreal units.
+    pub location: [f32; 3],
+    /// Its yaw, radians.
+    pub yaw: f32,
 }
 
 /// A character's patrol: the stops in order and how to go through them.
-/// Only patrols whose stops name no `Node` are read (no walking between
-/// points yet): the flying gunships and fighters, whose stops are each
-/// one flight animation.
+/// The flying gunships and fighters have one stop each, playing their
+/// flight; the briefing's walkers and spider droids walk to a `Node`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Patrol {
     pub points: Vec<PatrolPoint>,
@@ -210,11 +232,13 @@ const SS_SHUTDOWN: i32 = 4;
 
 /// A patrol from an actor's `PatrolRoute` (or a factory's
 /// `PatrolRouteFromFactory`, under `route`/`mode` names). `Err` says why
-/// it isn't followed.
+/// it isn't followed. `places` gives each map actor's place and yaw, by
+/// its name in lower case (see [`places`]).
 pub fn read_patrol(
     o: &rc_level::scripts::ScriptObject,
     route: &str,
     mode: &str,
+    places: &HashMap<String, ([f32; 3], f32)>,
 ) -> Result<Option<Patrol>, String> {
     let Some(Val::Structs(list)) = o.get(route) else {
         return Ok(None);
@@ -228,12 +252,22 @@ pub fn read_patrol(
     };
     let mut points = Vec::new();
     for s in list {
-        if let Some(n) = text(s, "Node") {
-            return Err(format!(
-                "its patrol walks to {n}: walking a patrol isn't done yet"
-            ));
-        }
+        let node = match text(s, "Node") {
+            Some(n) => match places.get(&n.to_ascii_lowercase()) {
+                Some((location, yaw)) => Some(PatrolNode {
+                    name: n,
+                    location: *location,
+                    yaw: *yaw,
+                }),
+                None => return Err(format!("its patrol goes to {n}, which isn't in the map")),
+            },
+            None => None,
+        };
+        let flag = |k: &str| matches!(s.get(k), Some(Val::Bool(true)));
         points.push(PatrolPoint {
+            node,
+            run_to_node: flag("RunToNode"),
+            orient_to_node: flag("OrientToNode"),
             pause: match s.get("PauseTime") {
                 Some(Val::Float(f)) => *f,
                 _ => 0.0,
@@ -518,6 +552,14 @@ pub fn bases(actors: &[ScriptActor]) -> std::collections::HashMap<String, ([f32;
     out
 }
 
+/// Every map actor's place (Unreal units) and yaw, path nodes included, by
+/// its name in lower case: where patrol stops send their characters.
+pub fn places(all: &[rc_level::scripts::Place]) -> HashMap<String, ([f32; 3], f32)> {
+    all.iter()
+        .map(|p| (p.name.to_ascii_lowercase(), (p.location, p.yaw)))
+        .collect()
+}
+
 fn yaw_of(a: &ScriptActor) -> f32 {
     match a.obj.get("Rotation") {
         Some(Val::Raw(b)) if b.len() >= 8 => {
@@ -536,6 +578,7 @@ pub fn find_cast(
     meshes: &HashMap<String, (String, String)>,
     file: &CastFile,
     map_skins: &HashMap<usize, Vec<Option<String>>>,
+    places: &HashMap<String, ([f32; 3], f32)>,
 ) -> (Vec<CastMember>, Vec<String>) {
     let mut out = Vec::new();
     let mut notes = Vec::new();
@@ -707,13 +750,17 @@ pub fn find_cast(
                 .int("Physics")
                 .or_else(|| defaults.number("Physics").map(|p| p as i32))
                 == Some(PHYS_ROOT_MOTION),
-            ground_speed: number("GroundSpeed", 440.0),
+            // With the "...Defaults" class laid over: SpiderDroidDefaults
+            // slows the spider droid to 150.
+            ground_speed: full_number("GroundSpeed").unwrap_or(440.0),
+            radius: full_number("CollisionRadius").unwrap_or(40.0),
+            can_run: o.flag("bCanRun", full.bool("bCanRun").unwrap_or(false)),
             shadow: is_pawn
                 && o.get("bActorShadows")
                     .map(|v| matches!(v, Val::Bool(true)))
                     .unwrap_or_else(|| defaults.bool("bActorShadows").unwrap_or(false)),
             life,
-            patrol: match read_patrol(o, "PatrolRoute", "PatrolMode") {
+            patrol: match read_patrol(o, "PatrolRoute", "PatrolMode", places) {
                 Ok(p) => p,
                 Err(e) => {
                     notes.push(format!("{} ({}): {e}", o.name, o.class));

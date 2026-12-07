@@ -10,10 +10,13 @@
 //!      the current one; nothing for the first stop),
 //!   2. stops patrolling if the current stop is past the end of the route
 //!      (or the patrol already ended),
-//!   3. otherwise queues the current stop: walk to its `Node` (not done
-//!      here: patrols with nodes aren't read), wait `PauseTime` seconds if
-//!      above 0, then play `Animation` `NumAnimLoops` times (at least
-//!      once) from the start each time, waiting for each to end,
+//!   3. otherwise queues the current stop: go to its `Node` (`GOAL_Goto`,
+//!      looking at it on the way), walking unless the stop says
+//!      `RunToNode` and the character can run (`ACTBot::Run` with the
+//!      pawn's `bCanRun`); turn to the node's facing if `OrientToNode`
+//!      (`GOAL_TurnTo`); wait `PauseTime` seconds if above 0; then play
+//!      `Animation` `NumAnimLoops` times (at least once) from the start
+//!      each time, waiting for each to end,
 //!   4. and moves to the next stop by `PatrolMode`: `PM_Loop` goes on and
 //!      wraps to the first stop after the last (so the last stop's event
 //!      is never sent), `PM_PingPong` turns round at either end,
@@ -28,7 +31,9 @@
 //!
 //! The flying gunships and fighters of geo_04a and geo_04d are such
 //! patrols: one stop, playing their flight once, whose event the level
-//! script waits for to take the ship away.
+//! script waits for to take the ship away. The geo_01briefing walkers and
+//! spider droids sleep until `VehiclesWalk` and then walk to one node
+//! across the battle plain.
 
 use crate::read::{Patrol, PatrolMode};
 use std::collections::VecDeque;
@@ -40,6 +45,13 @@ pub const START_WAIT: f32 = 0.2;
 /// One thing the patrol is doing.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Step {
+    /// Go to this place (Unreal units): walking, or running when `false`.
+    Goto {
+        to: [f32; 3],
+        walk: bool,
+    },
+    /// Turn to this yaw (radians).
+    TurnTo(f32),
     Wait(f32),
     /// Play this animation once from the start and wait for it to end.
     Anim(String),
@@ -71,6 +83,8 @@ pub struct PatrolRun {
     pub waited: f32,
     /// The first goal has started (for animations).
     pub started: bool,
+    /// The pawn's `bCanRun`: whether `RunToNode` makes it run.
+    pub can_run: bool,
     seed: u32,
 }
 
@@ -84,6 +98,7 @@ impl PatrolRun {
             goals: VecDeque::new(),
             waited: 0.0,
             started: false,
+            can_run: false,
             seed: seed | 1,
         };
         if !asleep {
@@ -138,6 +153,15 @@ impl PatrolRun {
             return out;
         }
         let p = points[self.index as usize].clone();
+        if let Some(n) = &p.node {
+            self.goals.push_back(Step::Goto {
+                to: n.location,
+                walk: !(self.can_run && p.run_to_node),
+            });
+            if p.orient_to_node {
+                self.goals.push_back(Step::TurnTo(n.yaw));
+            }
+        }
         if p.pause > 0.0 {
             self.goals.push_back(Step::Wait(p.pause));
         }
@@ -187,6 +211,9 @@ mod tests {
             loops: 1,
             event: Some(event.into()),
             make_invulnerable: false,
+            node: None,
+            run_to_node: false,
+            orient_to_node: false,
         }
     }
 
@@ -281,6 +308,70 @@ mod tests {
                 Step::Anim("Spin".into()),
                 Step::Anim("Spin".into())
             ]
+        );
+    }
+
+    /// geo_01briefing's walkers: asleep until `VehiclesWalk`, then one
+    /// stop, walking (no `RunToNode`) to `PathNode49`, and the patrol ends.
+    #[test]
+    fn a_walker_walks_to_its_node_then_stops() {
+        let mut p = stop("None", "None");
+        p.anim = None;
+        p.event = None;
+        p.node = Some(crate::read::PatrolNode {
+            name: "PathNode49".into(),
+            location: [22288.0, -66578.0, -8092.0],
+            yaw: 0.0,
+        });
+        let route = Patrol {
+            points: vec![p.clone()],
+            mode: PatrolMode::Once,
+        };
+        let mut r = PatrolRun::new(route.clone(), true, 3);
+        r.start();
+        r.goal_done();
+        assert_eq!(r.advance(), Next::default());
+        assert_eq!(
+            r.goals,
+            [Step::Goto {
+                to: [22288.0, -66578.0, -8092.0],
+                walk: true
+            }]
+        );
+        r.goal_done();
+        assert!(r.advance().ended);
+        // Running needs both `RunToNode` and the pawn's `bCanRun`; and
+        // `OrientToNode` turns it to the node's facing once there.
+        p.run_to_node = true;
+        p.orient_to_node = true;
+        let mut r = PatrolRun::new(
+            Patrol {
+                points: vec![p],
+                mode: PatrolMode::Once,
+            },
+            false,
+            3,
+        );
+        r.goal_done();
+        r.advance();
+        assert_eq!(
+            r.goals[0],
+            Step::Goto {
+                to: [22288.0, -66578.0, -8092.0],
+                walk: true
+            }
+        );
+        assert_eq!(r.goals[1], Step::TurnTo(0.0));
+        r.can_run = true;
+        r.index = 0;
+        r.goals.clear();
+        r.advance();
+        assert_eq!(
+            r.goals[0],
+            Step::Goto {
+                to: [22288.0, -66578.0, -8092.0],
+                walk: false
+            }
         );
     }
 }

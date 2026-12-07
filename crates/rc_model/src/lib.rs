@@ -108,6 +108,11 @@ pub struct Model {
     /// the animation: when (0 to 1 through it) and what. Notifies with no
     /// effect class are left out (the engine's `Notify` does nothing).
     pub effects: HashMap<String, Vec<(f32, NotifyEffect)>>,
+    /// View shakes each animation asks for (`AnimNotify_ShakeView`), by
+    /// our name for the animation (and, with `keep_sets`, by each kept
+    /// animation's own name): when (0 to 1 through it) and the values the
+    /// notify object sets.
+    pub shakes: HashMap<String, Vec<(f32, NotifyShake)>>,
     /// Every animation set read, first set first, when
     /// [`ModelSpec::keep_sets`] asked for them (empty otherwise).
     pub sets: Vec<rc_package::animation::MeshAnimation>,
@@ -236,6 +241,61 @@ pub struct NotifyEffect {
     pub tag: Option<String>,
     pub draw_scale: f32,
     pub draw_scale_3d: [f32; 3],
+}
+
+/// An `AnimNotify_ShakeView` (gameplay.u): shakes the player's view when
+/// its animation reaches it, if the player is within `ShakeRadius` of the
+/// actor playing it. Only the values the notify object sets are here
+/// (`None` for the rest): the class's own defaults fill the gaps, read by
+/// whoever plays the animation from gameplay.u.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct NotifyShake {
+    /// `ShakeRadius`, Unreal units.
+    pub radius: Option<f32>,
+    /// `ShakeMag`: how far the camera may move along X, Y and Z.
+    pub mag: Option<[f32; 3]>,
+    /// `ShakeRotationMag`: pitch, yaw and roll (Unreal angle units).
+    pub rotation_mag: Option<[i32; 3]>,
+    pub in_time: Option<f32>,
+    pub sustain_time: Option<f32>,
+    pub out_time: Option<f32>,
+    pub frequency: Option<f32>,
+}
+
+/// The values an `AnimNotify_ShakeView` object sets. `None` for another
+/// kind of notify.
+fn notify_shake(pkg: &Package, data: &[u8], object: i32) -> Option<NotifyShake> {
+    let ObjectRef::Export(k) = ObjectRef::from_index(object) else {
+        return None;
+    };
+    let e = pkg.exports.get(k)?;
+    if !pkg
+        .export_class_name(e)
+        .eq_ignore_ascii_case("AnimNotify_ShakeView")
+    {
+        return None;
+    }
+    let props = export_props(pkg, data, e).ok()?;
+    let get = |n: &str| properties::find(pkg, &props, n).map(|p| p.value.clone());
+    let float = |n: &str| match get(n) {
+        Some(Value::Float(f)) => Some(f),
+        _ => None,
+    };
+    let three = |n: &str| match get(n) {
+        Some(Value::Raw(b)) if b.len() >= 12 => {
+            Some([0, 4, 8].map(|i| [b[i], b[i + 1], b[i + 2], b[i + 3]]))
+        }
+        _ => None,
+    };
+    Some(NotifyShake {
+        radius: float("ShakeRadius"),
+        mag: three("ShakeMag").map(|v| v.map(f32::from_le_bytes)),
+        rotation_mag: three("ShakeRotationMag").map(|v| v.map(i32::from_le_bytes)),
+        in_time: float("InTime"),
+        sustain_time: float("SustainTime"),
+        out_time: float("OutTime"),
+        frequency: float("Frequency"),
+    })
 }
 
 /// What an `AnimNotify_Effect` object starts (its class's defaults:
@@ -581,6 +641,7 @@ impl Model {
         let mut triggers = HashMap::new();
         let mut notify_classes = HashMap::new();
         let mut effects = HashMap::new();
+        let mut shakes = HashMap::new();
         let mut read_sets: Vec<Option<rc_package::animation::MeshAnimation>> =
             (0..sets.len()).map(|_| None).collect();
         for (key, seq_name) in &spec.sequences {
@@ -644,6 +705,14 @@ impl Model {
                         .collect();
                     if !started.is_empty() {
                         effects.insert(key.clone(), started);
+                    }
+                    let shaken: Vec<(f32, NotifyShake)> = seq
+                        .notifies
+                        .iter()
+                        .filter_map(|n| notify_shake(&pkg, &data, n.object).map(|e| (n.time, e)))
+                        .collect();
+                    if !shaken.is_empty() {
+                        shakes.insert(key.clone(), shaken);
                     }
                     if k > 0 {
                         notes.push(format!(
@@ -782,6 +851,7 @@ impl Model {
             triggers,
             notify_classes,
             effects,
+            shakes,
             sets: Vec::new(),
         };
         if spec.keep_sets {
@@ -806,6 +876,22 @@ impl Model {
             // `named_clip` users such as the cast).
             for anim in &model.sets {
                 for seq in &anim.sequences {
+                    if !model
+                        .shakes
+                        .keys()
+                        .any(|k| k.eq_ignore_ascii_case(&seq.name))
+                    {
+                        let shaken: Vec<(f32, NotifyShake)> = seq
+                            .notifies
+                            .iter()
+                            .filter_map(|n| {
+                                notify_shake(&pkg, &data, n.object).map(|e| (n.time, e))
+                            })
+                            .collect();
+                        if !shaken.is_empty() {
+                            model.shakes.insert(seq.name.clone(), shaken);
+                        }
+                    }
                     if model
                         .triggers
                         .keys()
@@ -882,6 +968,19 @@ impl Model {
     /// The animation called `key`, if it was found.
     pub fn clip(&self, key: &str) -> Option<&Clip> {
         self.clips.get(key)
+    }
+
+    /// The view shakes of animation `name` (our name, or a kept
+    /// animation's own) between `from` (left out) and `to` (included),
+    /// 0 to 1 through it.
+    pub fn shakes_between(&self, name: &str, from: f32, to: f32) -> Vec<NotifyShake> {
+        self.shakes
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+            .flat_map(|(_, list)| list.iter())
+            .filter(|(t, _)| *t > from && *t <= to)
+            .map(|(_, n)| n.clone())
+            .collect()
     }
 
     /// The events animation `name` sends whose moment falls after `from`
