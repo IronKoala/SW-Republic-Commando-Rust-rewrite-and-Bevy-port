@@ -397,6 +397,11 @@ fn settings_file() {
         Settings::default().with_overrides(shipped).unwrap(),
         Settings::default()
     );
+    // The bacta dispenser's timing is the game's (BactaDispenser in
+    // ctgame.u: BactaRate 4, BactaRecharging.Duration 1).
+    let d = Settings::default();
+    assert_eq!(d.bacta_full_heal_seconds, 4.0);
+    assert_eq!(d.bacta_recharge_seconds, 1.0);
 }
 
 /// A save made while a script waits on a timer, with a counter half

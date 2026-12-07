@@ -1207,9 +1207,10 @@ fn steps() -> Vec<Step> {
             }
         }),
         // Hold Use through the whole heal, with a picture of the hands
-        // plugged in on the way.
+        // plugged in on the way: the canister's `Load` swing, then up to
+        // 4 s of healing (the game's `BactaRate`), with time to spare.
         ShotHolding("bacta_hands", Action::Use, 0.5),
-        Hold(Action::Use, 4.5),
+        Hold(Action::Use, 7.5),
         Check(
             "healing pulled the player in front of the dispenser and held them, the use panel filled, and the heal sounds played",
             bacta_pull_and_panel,

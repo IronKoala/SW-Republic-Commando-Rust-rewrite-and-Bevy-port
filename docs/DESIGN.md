@@ -1722,9 +1722,15 @@ alone and pushes that fading out past a kilometre, so only each part's
 own distance rule applies.
 
 **Bacta dispensers.** Hold Use within 256 units of one that's switched on
-(the game's `PlayerRange`) to heal at 50 health per second (our choice).
+(the game's `PlayerRange`) to heal at your full health divided by 4 a
+second, so empty to full in 4 s (the game's `BactaRate` 4; ctgame.u's
+`BactaDispenser.BeginActivating` heals `MaxHealth / BactaRate` a second).
 Starting sends the dispenser's `BactaActive.Event`; full health sends its
-`BactaRecharging.Event` and it rests 10 s (our choice). In geo_01a those
+`BactaRecharging.Event` and it rests 1 s (the game's
+`BactaRecharging.Duration`; `state Recharging` sets a timer for it and goes
+back to `Standby`). `MarkerProperties.u`'s `BactaDispenserGEO`, `RAS`,
+`CORE`, `TRN` and `YYY` don't change either; a map could still set its own
+`BactaRecharging` on a dispenser, which we don't read yet. In geo_01a those
 are `BactaDispenserActive` (a condition the reminder lines check) and
 `BactaUsed`, which is what opens the landing zone.
 
